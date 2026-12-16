@@ -8,6 +8,7 @@ __pycache__/
 *.log
 .ff_cache.json
 .te_actuals.json
+.tv_actuals.json
 # اسکرین‌شات‌ها و آرشیوها
 *.png
 !scripts/icon-*.png

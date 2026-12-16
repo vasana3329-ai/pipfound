@@ -390,14 +390,37 @@ def _verdict(actual, forecast, previous, mode, ccy=None):
     return res
 
 
-def _attach_verdicts(events):
+def _oldest_back_hours(events, default=48, cap=744):
+    """پهنای پنجرهٔ Actual از خودِ رویدادها (قدیمی‌ترین تا الآن).
+
+    چرا: آرشیو ۶/۱۲/۲۴ ساعته است ولی اندپوینت تا ۳۰ روز را هم می‌پذیرد؛ منبعِ
+    عدد باید همان‌قدر عقب برود که قدیمی‌ترین خبرِ همین فهرست. سقف ۳۱ روز.
+    """
+    now = datetime.datetime.now(datetime.timezone.utc)
+    hours = default
+    for ev in events or []:
+        try:
+            dt = datetime.datetime.fromisoformat(ev["iso"])
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            continue
+        age = (now - dt.astimezone(datetime.timezone.utc)).total_seconds() / 3600.0
+        if age > hours:
+            hours = age
+    return int(min(cap, max(1, hours + 1)))
+
+
+def _attach_verdicts(events, back_hours=None):
     """تزریقِ «حکمِ قطعی» به هر رویدادِ گذشته: تطبیقِ FF×TE روی (کشور، تاریخِ GMT،
     دقیقه‌ی GMT ±۱۰)؛ عددِ اعلام‌شده فقط از منبعِ ستونِ Actual می‌آید و اگر منبع
     در دسترس نبود، حکمِ «منبعِ اعلام‌شده در دسترس نبود» می‌مانَد — نه گزاره‌ی شرطی.
     حکم شاملِ **تأثیرِ همان نتیجه** هم هست (`effect`)، پس آرشیو هیچ گزاره‌ی
     «اگر بالاتر/پایین‌تر شد → …»ی نشان نمی‌دهد."""
+    if back_hours is None:
+        back_hours = _oldest_back_hours(events)
     try:
-        rows = M.get_actuals() or []
+        rows = M.get_actuals(back_hours=back_hours) or []
     except Exception:
         rows = []
     src_ok = bool(rows)
@@ -411,30 +434,59 @@ def _attach_verdicts(events):
         v = {"found": False, "outcome": "", "dir": "", "beat": "",
              "actual": "", "forecast": "", "previous": "",
              "effect": {"pairs": [], "gold": None}}
+        # چند خبر در همان دقیقه‌اند؛ نزدیک‌ترین نام را با امتیازِ هم‌نامی انتخاب
+        # می‌کنیم، نه اولین تطبیق (CPI y/y با «Core CPI YY» هم واژهٔ مشترک دارد
+        # و اولین تطبیق عددِ اشتباه می‌داد).
+        best, best_key = None, (0.0, 0)
         for r in rows:
             if (r.get("ccy") != ev.get("country") or r.get("date") != utc.date().isoformat()
                     or r.get("minute") is None or abs(r["minute"] - minute) > 10):
                 continue
-            if r.get("event") and ev.get("title") and not _titles_match(r["event"], ev["title"]):
-                continue  # چند خبر در همان دقیقه؛ نام نزدیک‌ترین است
+            cand = [_title_score(r.get("event") or "", ev.get("title") or ""),
+                    _title_score(r.get("alias") or "", ev.get("title") or "")]
+            cand = [s for s in cand if s is not None]
+            s = max(cand) if cand else 0.01   # نامی برای سنجش نبود ⇒ صرفِ زمان/کشور
+            if s <= 0:
+                continue
+            key = (s, 1 if (r.get("actual") or "").strip() else 0)
+            if key > best_key:
+                best, best_key = r, key
+        if best is not None:
             _cat, _icon, mode, _why = _classify(ev.get("title"), ev.get("country"))
-            # مقایسه با پیش‌بینیِ «همان تقویمی که کاربر دیده» (FF)؛ TE فقط عددِ Actual.
-            v = _verdict(r.get("actual"), (ev.get("forecast") or "").strip(),
+            # مقایسه با پیش‌بینیِ «همان تقویمی که کاربر دیده» (FF)؛ منبع فقط عددِ Actual.
+            v = _verdict(best.get("actual"), (ev.get("forecast") or "").strip(),
                          (ev.get("previous") or "").strip(), mode or "normal",
                          ev.get("country"))
-            break
         ev["verdict"] = v
     return src_ok
 
 
+def _title_tokens(s):
+    """واژه‌های قابلِ مقایسهٔ نامِ خبر؛ «y/y»=«yoy»=«yy» و «m/m»=«mm»."""
+    s = (s or "").lower()
+    for a, b in (("y/y", "yy"), ("m/m", "mm"), ("q/q", "qq"),
+                 ("yoy", "yy"), ("mom", "mm"), ("qoq", "qq")):
+        s = s.replace(a, b)
+    toks = set(re.findall(r"[a-z0-9]+", s))
+    return toks - {"s", "p", "global", "sa", "nsa", "flash", "prelim",
+                   "preliminary", "final", "the", "of", "in"}
+
+
+def _title_score(name, ff_title):
+    """امتیازِ هم‌نامیِ نامِ منبع با عنوانِ FF (۰..۱)؛ None اگر نامی نباشد."""
+    a, b = _title_tokens(name), _title_tokens(ff_title)
+    if not a or not b:
+        return None  # نبودِ نام ⇒ صرفِ زمان/کشور
+    inter = a & b
+    if not inter:
+        return 0.0
+    return len(inter) / float(len(a | b))
+
+
 def _titles_match(te_name, ff_title):
-    """نامِ کوتاهِ TE («ppi yoy») با عنوانِ FF («Manufacturing PPI y/y») هم‌خوان شمرده شود.
-    تطبیقِ واژه‌محور؛ فقط برای ردِّ نامشابه‌ها، نه برای ساختنِ حکم."""
-    te = set(re.findall(r"[a-z0-9]+", (te_name or "").lower()))
-    ff = set(re.findall(r"[a-z0-9]+", (ff_title or "").lower()))
-    if not te or not ff:
-        return True  # نبودِ نام ⇒ صرفِ زمان/کشور
-    return bool(te & ff)
+    """نامِ منبع با عنوانِ FF هم‌خوان است؟ (واژه‌محور؛ فقط ردِّ نامشابه‌ها)"""
+    s = _title_score(te_name, ff_title)
+    return True if s is None else s > 0
 
 
 def archive(hours=6):

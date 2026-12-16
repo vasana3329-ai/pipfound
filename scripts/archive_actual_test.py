@@ -141,8 +141,8 @@ if not NO_MUT:
     print("═══ ۲) جهش‌آزماییِ قاعده (قرمز/بی‌گناه) ═══")
     red("گیرنده‌ی Actual (get_actuals) حذف شده",
         "گیرنده‌ی Actual",
-        lambda d: edit(d, "macro_context.py", "def get_actuals(max_age=3600):",
-                       "def get_actuals_gone(max_age=3600):"))
+        lambda d: edit(d, "macro_context.py", "def get_actuals(",
+                       "def get_actuals_gone("))
     red("الگوی ستونِ Actual در پارسر نیست",
         "الگوی ستونِ Actual",
         lambda d: edit(d, "macro_context.py", "<span id='actual'>",

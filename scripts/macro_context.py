@@ -8,7 +8,7 @@ Usage:
   python3 macro_context.py --symbol XAUUSD # filter events by currencies that move this symbol
   python3 macro_context.py --json
 """
-import sys, json, urllib.request, argparse, datetime, ssl, re, html, threading
+import sys, json, urllib.request, argparse, datetime, ssl, re, html, threading, gzip
 
 UA={"User-Agent":"Mozilla/5.0"}
 def _ctx():
@@ -183,46 +183,232 @@ def _parse_te_calendar(page):
     return rows
 
 
-def get_actuals(max_age=3600, timeout=FETCH_TIMEOUT):
-    """اعدادِ «اعلام‌شده» (Actual) از Trading Economics؛ [] اگر شبکه/منبع نبود.
+# ── ستونِ «اعلام‌شده» (Actual) — منبعِ اصلی: تقویمِ TradingView ─────────────
+# چرا عوض شد: صفحهٔ تقویمِ Trading Economics از دسامبرِ ۲۰۲۶ دیگر جدولِ آماده
+# در HTML نمی‌دهد (اپِ Next.js است و ردیف‌ها در مرورگر ساخته می‌شوند)؛ پارسرِ
+# قدیمی همیشه ۰ ردیف می‌داد ⇒ هر خبر «نتیجهٔ اعلام‌شده در دسترس نبود» می‌گرفت.
+# تقویمِ TradingView یک اندپوینتِ JSONِ عمومی دارد که عددِ Actual را مستقیم
+# می‌دهد و زمان‌هایش UTC است. این منبعِ اصلی است؛ پارسرِ قدیمی فالبک می‌مانَد.
+TV_URL="https://economic-calendar.tradingview.com/events"
+TV_UA={"User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+       "Accept":"application/json",
+       "Origin":"https://www.tradingview.com",
+       "Referer":"https://www.tradingview.com/"}
+TV_COUNTRIES="US,EU,GB,JP,AU,NZ,CA,CH,CN,DE,FR,IT"
+TV_CACHE=os.path.join(os.path.dirname(os.path.abspath(__file__)),".tv_actuals.json")
 
+# ── Flash PMI: عددِ Actual در TradingView همیشه خالی است ────────────────────
+# شاهدِ زنده: ۱۵ ردیفِ Flash PMI در ۳۰ روز، صفر عددِ Actual. ولی صفحهٔ شاخصِ
+# Trading Economics تازه‌ترین خوانش را در متنِ توضیح دارد («... to 51.5 in
+# December 2026»). فقط اگر ماه/سالِ خوانش همان ماه/سالِ رویداد باشد پذیرفته
+# می‌شود (عددِ ماهِ قبل هرگز به‌جای انتشارِ امروز نمی‌نشیند).
+TE_PMI_URL="https://tradingeconomics.com/"
+TE_PMI_AREA={"GB":"united-kingdom","DE":"germany","FR":"france","EU":"euro-area","IT":"italy"}
+TE_PMI_KIND=(("manufacturing","manufacturing-pmi"),("services","services-pmi"))
+TE_PMI_UA=dict(TE_UA, **{"Accept-Encoding":"gzip, deflate"})
+_EN_MONTHS={"january":1,"february":2,"march":3,"april":4,"may":5,"june":6,
+            "july":7,"august":8,"september":9,"october":10,"november":11,"december":12}
+
+
+def _te_pmi_slug(row):
+    """(کشورِ منبع، نوعِ PMI) → نشانیِ صفحهٔ شاخصِ TE؛ غیرِ Flash PMI ⇒ None."""
+    ev=(row.get("event") or "").lower()
+    if "pmi" not in ev or "flash" not in ev: return None
+    area=TE_PMI_AREA.get((row.get("src") or "").upper())
+    if not area: return None
+    for word, slug in TE_PMI_KIND:
+        if word in ev: return area + "/" + slug
+    return None
+
+
+def _te_pmi_latest(page):
+    """(عدد، سال، ماه) تازه‌ترین خوانشِ صفحهٔ شاخصِ TE؛ نبود ⇒ None."""
+    m=re.search(r'<h2[^>]*id="description"[^>]*>(.*?)</h2>', page or "", re.S)
+    text=html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))) if m else ""
+    v=re.search(r'to\s+([\d]+(?:\.[\d]+)?)\s+in\s+([A-Za-z]+)\s+(\d{4})', text)
+    if not v: return None
+    mon=_EN_MONTHS.get(v.group(2).lower())
+    if not mon: return None
+    return (v.group(1), int(v.group(3)), mon)
+
+
+def _te_pmi_stored(slug):
+    """(تازه هست؟, مقدار) از حافظه — مقدار None یعنی «پرسیدیم، عدد نبود»."""
+    with _MEM_LOCK:
+        e=_MEM.get("tepmi:"+slug)
+    if not e: return (False, None)
+    ttl = 21600 if e[1] else 600
+    if time.time()-e[0] >= ttl: return (False, None)
+    return (True, e[1])
+
+
+def _te_pmi_reading(slug, timeout=FETCH_TIMEOUT):
+    """خوانشِ صفحهٔ TE با کش: عددِ سالم ۶ ساعت، پاسخِ خالی ۱۰ دقیقه."""
+    fresh, got = _te_pmi_stored(slug)
+    if fresh: return got
+    got=None
+    try:
+        req=urllib.request.Request(TE_PMI_URL+slug, headers=TE_PMI_UA)
+        with urllib.request.urlopen(req, timeout=min(12, timeout), context=CTX) as r:
+            raw=r.read()
+            if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw=gzip.decompress(raw)
+            got=_te_pmi_latest(raw.decode("utf-8", "replace"))
+    except Exception:
+        got=None
+    _mem_put("tepmi:"+slug, got)
+    return got
+
+
+def _fill_te_pmi_actuals(rows, timeout=FETCH_TIMEOUT):
+    """پرکردنِ عددِ Flash PMIهای بی‌عدد، از صفحهٔ شاخصِ Trading Economics.
+
+    واکشی هم‌زمان ولی سقف‌دار (۴ تا هم‌زمان، کل صبر ≤۱۰ ثانیه): TE با درخواستِ
+    بی‌سقف کند/timeout می‌شد؛ gzip حجم را ۵ برابر کم می‌کند و یک دور ۸ صفحه
+    حدود ۱.۵ ثانیه می‌شود. اگر صفحه‌ای در مهلت نیامد، عددش خالی می‌مانَد و
+    درخواستِ بعدی (کشِ ۱۰ دقیقه‌ای) دوباره می‌پرسد.
+    """
+    need=[]
+    for r in rows:
+        if r.get("actual"): continue
+        slug=_te_pmi_slug(r)
+        if not slug: continue
+        fresh, _got = _te_pmi_stored(slug)
+        if not fresh and slug not in need: need.append(slug)
+    if need:
+        sem=threading.Semaphore(4)
+        def work(s):
+            with sem: _te_pmi_reading(s, timeout=timeout)
+        threads=[threading.Thread(target=work, args=(s,), daemon=True) for s in need]
+        for t in threads: t.start()
+        deadline=time.time()+min(10, max(3, int(timeout or 0)))
+        for t in threads: t.join(timeout=max(0.05, deadline-time.time()))
+    for r in rows:
+        if r.get("actual"): continue
+        slug=_te_pmi_slug(r)
+        if not slug: continue
+        fresh, got = _te_pmi_stored(slug)
+        if not fresh or not got: continue
+        try:
+            y, m = [int(x) for x in r["date"].split("-")[:2]]
+        except Exception:
+            continue
+        if (got[1], got[2]) == (y, m):
+            r["actual"]=got[0]
+    return rows
+
+
+def _tv_num(v):
+    """عددِ JSONِ TradingView → رشتهٔ کوتاه («-2.9» · «195000»)؛ None ⇒ ""."""
+    if v is None: return ""
+    if isinstance(v, float) and v.is_integer(): return str(int(v))
+    return str(v)
+
+
+def _parse_tv_events(payload):
+    """پاسخِ JSONِ تقویمِ TradingView → [{ccy,date(GMT),minute,event,actual,forecast}].
+
+    شکلِ ردیف عمداً همان شکلِ پارسرِ قدیمی است تا تطبیقِ حکم در `fundamental`
+    دست نخورد: `date` تاریخِ GMT و `minute` دقیقهٔ همان روزِ GMT است.
+    """
+    rows=[]; seen=set()
+    for e in (payload or {}).get("result") or []:
+        ccy=(e.get("currency") or "").strip()
+        try:
+            dt=datetime.datetime.fromisoformat(str(e.get("date") or "").replace("Z","+00:00"))
+        except Exception:
+            continue
+        if not ccy or dt.tzinfo is None:
+            continue
+        utc=dt.astimezone(datetime.timezone.utc)
+        row={"ccy":ccy, "date":utc.date().isoformat(),
+             "minute":utc.hour*60+utc.minute,
+             "event":(e.get("title") or "").strip(),
+             "alias":(e.get("indicator") or "").strip(),
+             "actual":_tv_num(e.get("actual")),
+             "forecast":_tv_num(e.get("forecast")),
+             "src":(e.get("country") or "").strip()}
+        key=(row["ccy"],row["date"],row["minute"],row["event"],row["actual"],row["forecast"])
+        if key in seen: continue
+        seen.add(key); rows.append(row)
+    return rows
+
+
+def _fetch_tv_actuals(back_hours, timeout=FETCH_TIMEOUT):
+    """واکشیِ Actual از TradingView برای پنجرهٔ [الآن − back_hours ، الآن + ۲ساعت]."""
+    now=datetime.datetime.now(datetime.timezone.utc)
+    start=now-datetime.timedelta(hours=max(1,int(back_hours)))
+    end=now+datetime.timedelta(hours=2)
+    fmt=lambda d: d.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    url="%s?from=%s&to=%s&countries=%s"%(TV_URL,fmt(start),fmt(end),TV_COUNTRIES)
+    req=urllib.request.Request(url,headers=TV_UA)
+    with urllib.request.urlopen(req,timeout=timeout,context=CTX) as r:
+        rows=_parse_tv_events(json.loads(r.read().decode("utf-8","replace")))
+    return _fill_te_pmi_actuals(rows, timeout=timeout)
+
+
+def get_actuals(max_age=3600, back_hours=48, timeout=FETCH_TIMEOUT):
+    """اعدادِ «اعلام‌شده» (Actual) از TradingView؛ [] اگر شبکه/منبع نبود.
 
     آرشیوِ اقتصادی برای «حکمِ قطعی» به این عدد نیاز دارد (FF نمی‌دهد). کشِ ۱ساعته
-    تا به 429/بلاک نخوریم؛ خرابیِ شبکه همیشه به [] می‌رسد (اپ نباید بشکند).
+    (به‌ازای هر پنجره) تا به منبع فشار نیاید؛ خرابیِ شبکه همیشه به [] یا کشِ کهنه
+    می‌رسد (اپ نباید بشکند).
+
+    **پاسخِ خالی کش نمی‌شود:** پیش‌تر یک `[]` مثلِ پاسخِ سالم یک ساعت ذخیره
+    می‌شد و «نتیجه در دسترس نیست» را یک ساعت زنده نگه می‌داشت.
 
     مثلِ تقویم: حافظهٔ درون‌پروسه + تک‌پروازی + تایم‌اوتِ کوتاه‌تر (۱۲ ثانیه)
     تا صفحهٔ فاندمنتال هیچ‌وقت پشتِ یک منبعِ کند گیر نکند.
     """
-    key="te%d"%int(max_age)
+    days=max(1,int((max(1,int(back_hours))+23)//24))
+    key="tv%d"%days
     d=_mem_get(key, max_age)
     if d is not None: return d
-    d=_disk(key, TE_CACHE, max_age)
-    if d is not None: return _mem_put(key, d.get("rows") or [])
+    # کشِ خالی پذیرفته نمی‌شود: نسخهٔ قبلی همین‌جا یک `{"rows": []}` کهنه را
+    # «پاسخِ آماده» می‌دید و تا یک ساعت «نتیجه در دسترس نیست» را برمی‌گردانْد.
+    d=_disk(key, TV_CACHE, max_age)
+    if d is not None and (d.get("rows") or []): return _mem_put(key, d["rows"])
     leader, ev=_flock(key)
     if not leader:
         d=_mem_get(key, max_age)
         if d is not None: return d
-        d=_disk(key, TE_CACHE, max_age)
-        if d is not None: return _mem_put(key, d.get("rows") or [])
-    rows=None
-    if not _down(key):
-        try:
-            req=urllib.request.Request(TE_URL,headers=TE_UA)
-            with urllib.request.urlopen(req,timeout=timeout,context=CTX) as r:
-                page=r.read().decode("utf-8","replace")
-            rows=_parse_te_calendar(page)
-            try:
-                with open(TE_CACHE,"w") as f: json.dump({"at":time.time(),"rows":rows},f)
-            except Exception: pass
-        except Exception:
-            _mark_down(key)
-    if leader:
-        _funlock(key, ev)
-    if rows is not None:
-        return _mem_put(key, rows)
+        d=_disk(key, TV_CACHE, max_age)
+        if d is not None and (d.get("rows") or []): return _mem_put(key, d["rows"])
+    rows=[]
     try:
-        with open(TE_CACHE) as f: return _mem_put(key, json.load(f).get("rows") or [])
-    except Exception: return _mem_put(key, [])
+        if not _down(key):
+            rows=_fetch_tv_actuals(days*24, timeout=timeout) or []
+            if rows:
+                try:
+                    with open(TV_CACHE,"w") as f: json.dump({"at":time.time(),"rows":rows},f)
+                except Exception: pass
+    except Exception:
+        rows=[]; _mark_down(key)
+    finally:
+        if leader: _funlock(key, ev)
+    if rows:
+        return _mem_put(key, rows)
+    # فالبکِ ۱: پارسرِ قدیمیِ Trading Economics (اگر صفحه‌اش روزی جدول‌دار برگردد)
+    try:
+        req=urllib.request.Request(TE_URL,headers=TE_UA)
+        with urllib.request.urlopen(req,timeout=timeout,context=CTX) as r:
+            page=r.read().decode("utf-8","replace")
+        rows=_parse_te_calendar(page) or []
+    except Exception:
+        rows=[]
+    if rows:
+        return _mem_put(key, rows)
+    # فالبکِ ۲: کشِ کهنهٔ هر دو منبع — کهنه بهتر از «عدد نداریم» است
+    for p in (TV_CACHE, TE_CACHE):
+        try:
+            with open(p) as f:
+                rows=json.load(f).get("rows") or []
+        except Exception:
+            rows=[]
+        if rows:
+            return _mem_put(key, rows)
+    return _mem_put(key, [])
 
 
 def warm():
