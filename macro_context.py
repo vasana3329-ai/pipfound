@@ -8,7 +8,7 @@ Usage:
   python3 macro_context.py --symbol XAUUSD # filter events by currencies that move this symbol
   python3 macro_context.py --json
 """
-import sys, json, urllib.request, urllib.error, argparse, datetime, ssl, re, html, threading
+import sys, json, urllib.request, urllib.error, urllib.parse, argparse, datetime, ssl, re, html, threading, gzip
 import copy, math, tempfile
 from zoneinfo import ZoneInfo
 
@@ -301,7 +301,7 @@ def _disk(key, path, max_age=None):
         else: return None
         if not _finite(at): return None
         _validate_data(key, rows)
-        meta=dict(meta, source="forexfactory" if key=="cal" else "tradingeconomics",
+        meta=dict(meta, source="forexfactory" if key=="cal" else "tradingview",
                   fetched_at=at, max_age=CALENDAR_MAX_AGE if key=="cal" else ACTUALS_MAX_AGE)
         meta.setdefault("source_status", "ok")
         data=SourceRows(rows, meta)
@@ -338,7 +338,7 @@ def _atomic_write(path, payload):
 
 def _fallback(key, candidate, error, status="stale"):
     meta=copy.deepcopy(getattr(candidate, "metadata", {}))
-    meta.setdefault("source", "forexfactory" if key=="cal" else "tradingeconomics")
+    meta.setdefault("source", "forexfactory" if key=="cal" else "tradingview")
     meta.setdefault("fetched_at", None)
     meta.update(source_status=status if candidate else "unavailable", error=str(error),
                 max_age=CALENDAR_MAX_AGE if key=="cal" else ACTUALS_MAX_AGE)
@@ -380,7 +380,7 @@ def _get_rows(key, path, max_age, fetch) -> SourceRows:
             try:
                 rows=_validate_data(key, fetch())
                 if not rows: raise ValueError("منبع، ردیفِ معتبرِ تقویم برنگرداند")
-                result=SourceRows(rows, {"source":"forexfactory" if key=="cal" else "tradingeconomics",
+                result=SourceRows(rows, {"source":"forexfactory" if key=="cal" else "tradingview",
                                         "fetched_at":time.time(), "source_status":"ok", "max_age":max_age})
                 if key=="cal" and not calendar_quality(result)["coverage_ok"]:
                     raise ValueError("منبع، تقویمِ هفتهٔ کنونی را برنگرداند")
@@ -488,17 +488,192 @@ def _parse_te_calendar(page):
     return rows
 
 
+# ── منبعِ اصلیِ Actual: تقویمِ TradingView (JSON) ─────────────────────────
+# تقویمِ Trading Economics دیگر جدولِ آماده ندارد (صفحه به Next.js تبدیل شده؛
+# HTMLِ سرور فقط پوسته است و نشانهٔ ستونِ actual ندارد). پس TE فقط فالبکِ پارسنرِ
+# قدیمی می‌مانَد و منبعِ اصلی TV است که همان شکلِ ردیف را می‌دهد. کشورهای
+# DE/FR/IT هم جدا می‌آیند (FF آلمان/فرانسه را با EUR می‌دهد و تفکیکشان از رویِ
+# عنوان است).
+TV_URL="https://economic-calendar.tradingview.com/events"
+TV_COUNTRIES="US,EU,GB,JP,AU,NZ,CA,CH,CN,DE,FR,IT"
+TV_BACK_DAYS=31
+TV_UA={"User-Agent":TE_UA["User-Agent"], "Accept":"application/json",
+       "Origin":"https://www.tradingview.com", "Referer":"https://www.tradingview.com/"}
+
+# Flash PMI در TradingView هیچ actual ندارد (شاهد: ۱۵ ردیفِ ۳۰ روز، صفر عدد).
+# صفحهٔ شاخصِ Trading Economics تازه‌ترین خوانش را در h2#description دارد:
+# «... to 51.5 in December 2026». فقط اگر ماه/سالِ خوانش برابر ماه/سالِ
+# رویداد باشد پذیرفته می‌شود (عددِ ماهِ قبل هرگز به‌جای انتشارِ امروز نمی‌نشیند).
+TE_PMI_AREA={"GB":"united-kingdom","DE":"germany","FR":"france","EU":"euro-area","IT":"italy"}
+TE_PMI_KIND=(("manufacturing","manufacturing-pmi"),("services","services-pmi"))
+TE_PMI_UA=dict(TE_UA, **{"Accept-Encoding":"gzip, deflate"})
+_EN_MONTHS={"january":1,"february":2,"march":3,"april":4,"may":5,"june":6,
+            "july":7,"august":8,"september":9,"october":10,"november":11,"december":12}
+_PMI_MEM={}
+_PMI_LOCK=threading.Lock()
+
+
+def _tv_num(v, unit=""):
+    """عددِ JSONِ TradingView + واحدِ خودش → رشتهٔ کوتاه («3.6%» · «-2.9»).
+
+    واحد از فیلدِ `unit`ِ خودِ API می‌آید (مثلاً «%» برای CPI) تا مقایسه با
+    پیش‌بینیِ FF هم‌واحد باشد؛ بدونِ واحد فقط عدد برمی‌گردد. None ⇒ "".
+    """
+    if v is None: return ""
+    s=str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    u=str(unit or "").strip()
+    if u and not s.endswith(u): s+=u
+    return s
+
+
+def _parse_tv_events(payload):
+    """پاسخِ JSONِ تقویمِ TradingView → [{ccy,date(GMT),minute,event,alias,actual,forecast,src}].
+
+    شکلِ پایه همان شکلِ پارسرِ TE است (ccy/date/minute/event/actual/forecast)
+    تا زنجیرهٔ حکم دست نخورد؛ `alias` (فیلدِ indicator) و `src` (کشورِ TV)
+    برای تطبیقِ درستِ نام و تفکیکِ آلمان/فرانسه/منطقهٔ یورو اضافه شده‌اند.
+    """
+    rows=[]; seen=set()
+    for e in (payload or {}).get("result") or []:
+        if not isinstance(e, dict): continue
+        ccy=(e.get("currency") or "").strip()
+        try:
+            dt=datetime.datetime.fromisoformat(str(e.get("date") or "").replace("Z","+00:00"))
+        except (TypeError, ValueError):
+            continue
+        if not ccy or dt.tzinfo is None: continue
+        utc=dt.astimezone(UTC)
+        unit=e.get("unit") or ""
+        row={"ccy":ccy, "date":utc.date().isoformat(),
+             "minute":utc.hour*60+utc.minute,
+             "event":(e.get("title") or "").strip(),
+             "alias":(e.get("indicator") or "").strip(),
+             "actual":_tv_num(e.get("actual"), unit),
+             "forecast":_tv_num(e.get("forecast"), unit),
+             "src":(e.get("country") or "").strip()}
+        if not row["event"]: continue
+        key=(row["ccy"],row["date"],row["minute"],row["event"],row["actual"],row["forecast"])
+        if key in seen: continue
+        seen.add(key); rows.append(row)
+    return rows
+
+
+def _te_pmi_slug(row):
+    """(کشورِ منبع، نوعِ PMI) → نشانیِ صفحهٔ شاخصِ TE؛ غیرِ Flash PMI ⇒ None."""
+    ev=(row.get("event") or "").lower()
+    if "pmi" not in ev or "flash" not in ev: return None
+    area=TE_PMI_AREA.get((row.get("src") or "").upper())
+    if not area: return None
+    for word, slug in TE_PMI_KIND:
+        if word in ev: return area + "/" + slug
+    return None
+
+
+def _te_pmi_latest(page):
+    """(عدد، سال، ماه) تازه‌ترین خوانشِ صفحهٔ شاخصِ TE؛ نبود ⇒ None."""
+    m=re.search(r'<h2[^>]*id="description"[^>]*>(.*?)</h2>', page or "", re.S)
+    text=html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))) if m else ""
+    v=re.search(r'to\s+([\d]+(?:\.[\d]+)?)\s+in\s+([A-Za-z]+)\s+(\d{4})', text)
+    if not v: return None
+    mon=_EN_MONTHS.get(v.group(2).lower())
+    if not mon: return None
+    return (v.group(1), int(v.group(3)), mon)
+
+
+def _te_pmi_stored(slug):
+    """(تازه هست؟, مقدار) از حافظه — مقدار None یعنی «پرسیدیم، عدد نبود»."""
+    with _PMI_LOCK:
+        e=_PMI_MEM.get(slug)
+    if not e: return (False, None)
+    ttl = 21600 if e[1] else 600
+    if time.time()-e[0] >= ttl: return (False, None)
+    return (True, e[1])
+
+
+def _te_pmi_reading(slug, timeout=FETCH_TIMEOUT):
+    """خوانشِ صفحهٔ TE با کش: عددِ سالم ۶ ساعت، پاسخِ خالی ۱۰ دقیقه."""
+    fresh, got = _te_pmi_stored(slug)
+    if fresh: return got
+    got=None
+    try:
+        req=urllib.request.Request("https://tradingeconomics.com/"+slug, headers=TE_PMI_UA)
+        with urllib.request.urlopen(req, timeout=min(12, timeout), context=CTX) as r:
+            raw=r.read()
+            hdrs=getattr(r, "headers", None) or {}
+            if (hdrs.get("Content-Encoding") or "").lower() == "gzip":
+                raw=gzip.decompress(raw)
+            got=_te_pmi_latest(raw.decode("utf-8", "replace"))
+    except Exception:
+        got=None
+    with _PMI_LOCK:
+        _PMI_MEM[slug]=(time.time(), got)
+    return got
+
+
+def _fill_te_pmi_actuals(rows, timeout=FETCH_TIMEOUT):
+    """پرکردنِ عددِ Flash PMIهای بی‌عدد، از صفحهٔ شاخصِ Trading Economics.
+
+    واکشی هم‌زمان ولی سقف‌دار (۴ تا هم‌زمان، کل صبر ≤۱۰ ثانیه): TE با درخواستِ
+    بی‌سقف کند/timeout می‌شد؛ gzip حجم را ۵ برابر کم می‌کند و یک دور ۸ صفحه
+    حدود ۱.۵ ثانیه می‌شود. اگر صفحه‌ای در مهلت نیامد، عددش خالی می‌مانَد و
+    درخواستِ بعدی (کشِ ۱۰ دقیقه‌ای) دوباره می‌پرسد.
+    """
+    need=[]
+    for r in rows:
+        if r.get("actual") or not _te_pmi_slug(r): continue
+        slug=_te_pmi_slug(r)
+        fresh, _got = _te_pmi_stored(slug)
+        if not fresh and slug not in need: need.append(slug)
+    if need:
+        sem=threading.Semaphore(4)
+        def work(s):
+            with sem: _te_pmi_reading(s, timeout=timeout)
+        threads=[threading.Thread(target=work, args=(s,), daemon=True) for s in need]
+        for t in threads: t.start()
+        deadline=time.time()+min(10, max(3, int(timeout or 0)))
+        for t in threads: t.join(timeout=max(0.05, deadline-time.time()))
+    for r in rows:
+        if r.get("actual"): continue
+        slug=_te_pmi_slug(r)
+        if not slug: continue
+        fresh, got = _te_pmi_stored(slug)
+        if not fresh or not got: continue
+        try:
+            y, m = [int(x) for x in r["date"].split("-")[:2]]
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if (got[1], got[2]) == (y, m):
+            r["actual"]=got[0]
+    return rows
+
+
+def _fetch_actuals(timeout=FETCH_TIMEOUT):
+    """Actual از TradingView؛ پاسخِ غیرِJSON (صفحهٔ قدیمی/TE) ⇒ پارسرِ TE."""
+    now=datetime.datetime.now(UTC)
+    qs=("from="+urllib.parse.quote((now-datetime.timedelta(days=TV_BACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+        +"&to="+urllib.parse.quote((now+datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+        +"&countries="+TV_COUNTRIES)
+    req=urllib.request.Request(TV_URL+"?"+qs, headers=TV_UA)
+    with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
+        raw=r.read()
+    text=raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    try:
+        payload=json.loads(text)
+    except (TypeError, ValueError):
+        return _parse_te_calendar(text)
+    return _fill_te_pmi_actuals(_parse_tv_events(payload), timeout=timeout)
+
+
 def get_actuals(max_age=3600, timeout=FETCH_TIMEOUT):
     """List-compatible Actual rows, or [] with explicit unavailable provenance.
 
-    All max_age policies share the one TE source flight. Empty/challenge HTML
-    is a source failure; stale rows are retained without resetting capture time.
+    All max_age policies share the one source flight. Empty/challenge HTML is a
+    source failure; stale rows are retained without resetting capture time.
+    Primary source is TradingView JSON; the legacy TE parser stays as fallback.
     """
     max_age=_age_limit(max_age, ACTUALS_MAX_AGE)
     def fetch():
-        req=urllib.request.Request(TE_URL, headers=TE_UA)
-        with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
-            return _parse_te_calendar(r.read().decode("utf-8", "replace"))
+        return _fetch_actuals(timeout)
     return _get_rows("te", TE_CACHE, max_age, fetch)
 
 

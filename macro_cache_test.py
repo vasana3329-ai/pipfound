@@ -536,6 +536,40 @@ class MacroTests(unittest.TestCase):
             self.attach([payload], [actual(self.clock - 600, title=title)])
             self.assertFalse(payload["verdict"]["found"], title)
 
+    def test_tv_rows_keep_alias_src_and_unit(self):
+        payload = {"result": [
+            {"title": "Inflation Rate YoY", "indicator": "CPI YY", "country": "GB",
+             "currency": "GBP", "actual": 3.6, "forecast": 3.7, "unit": "%",
+             "date": "2026-11-18T13:00:00.000Z"},
+            {"title": "S&P Global Manufacturing PMI Flash", "indicator": "S&P MFG Flash PMI",
+             "country": "DE", "currency": "EUR", "actual": None, "forecast": 54.6,
+             "date": "2026-11-18T13:00:00.000Z"},
+        ]}
+        rows = M._parse_tv_events(payload)
+        cpi, pmi = rows[0], rows[1]
+        self.assertEqual((cpi["ccy"], cpi["date"], cpi["minute"]), ("GBP", "2026-11-18", 780))
+        self.assertEqual((cpi["actual"], cpi["forecast"], cpi["alias"], cpi["src"]),
+                         ("3.6%", "3.7%", "CPI YY", "GB"))
+        self.assertEqual(pmi["actual"], "")
+        self.assertTrue(F._titles_match("CPI YY", "CPI y/y"))
+        self.assertTrue(F._row_matches(cpi, "CPI y/y"))
+        self.assertFalse(F._row_matches(cpi, "Core CPI y/y"))
+        self.assertTrue(F._row_matches(pmi, "German Flash Manufacturing PMI"))
+        self.assertFalse(F._row_matches(pmi, "Flash Manufacturing PMI"))
+        self.assertFalse(F._row_matches(pmi, "French Flash Manufacturing PMI"))
+
+    def test_tv_alias_row_attaches_cpi_verdict(self):
+        ev = event(self.clock, title="CPI y/y", ccy="GBP", forecast="3.7%", previous="3.6%")
+        payload = dict(ev, iso=ev["date"])
+        row = {"ccy": "GBP", "date": "2026-11-18", "minute": 780,
+               "event": "Inflation Rate YoY", "alias": "CPI YY", "src": "GB",
+               "actual": "3.6%", "forecast": "3.7%"}
+        self.attach([payload], [row])
+        v = payload["verdict"]
+        self.assertTrue(v["found"])
+        self.assertEqual(v["actual"], "3.6%")
+        self.assertEqual(v["outcome"], "نزولی")
+
     def test_matching_handles_midnight_without_date_guess(self):
         at = D.datetime(2026, 11, 18, 0, 3, tzinfo=UTC).timestamp()
         ev = event(at)
