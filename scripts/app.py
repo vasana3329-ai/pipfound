@@ -4906,7 +4906,7 @@ window.__pipfoundBooted = true;
     var src = "", toks = [], seen = {}, i;
     for (i = 0; i < parts.length; i++){
       if (i % 2 === 0){ src += escRe(parts[i]); }
-      else { toks.push(parts[i]); src += "(.+?)"; }
+      else { toks.push(parts[i]); src += "(.*?)"; }
     }
     for (i = 0; i < toks.length; i++){ if (seen[toks[i]] == null) seen[toks[i]] = i + 1; }
     var rep = out;
@@ -5592,7 +5592,7 @@ setInterval(load, 60000);
     var src = "", toks = [], seen = {}, i;
     for (i = 0; i < parts.length; i++){
       if (i % 2 === 0){ src += escRe(parts[i]); }
-      else { toks.push(parts[i]); src += "(.+?)"; }
+      else { toks.push(parts[i]); src += "(.*?)"; }
     }
     for (i = 0; i < toks.length; i++){ if (seen[toks[i]] == null) seen[toks[i]] = i + 1; }
     var rep = out;
