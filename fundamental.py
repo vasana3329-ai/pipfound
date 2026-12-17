@@ -481,7 +481,7 @@ def _attach_verdicts(events):
         else:
             candidates={}
             for r in rows:
-                if r.get("ccy")!=ev.get("country") or not _titles_match(r.get("event"), ev.get("title")):
+                if r.get("ccy")!=ev.get("country") or not _row_matches(r, ev.get("title")):
                     continue
                 release=datetime.datetime.combine(datetime.date.fromisoformat(r["date"]),
                                                    datetime.time(), datetime.timezone.utc)
@@ -511,6 +511,11 @@ def _title_tokens(title):
         (r"\by\s*/\s*y\b|\byear[ -]over[ -]year\b", " yoy "),
         (r"\bm\s*/\s*m\b|\bmonth[ -]over[ -]month\b", " mom "),
         (r"\bq\s*/\s*q\b|\bquarter[ -]over[ -]quarter\b", " qoq "),
+        (r"\byy\b", " yoy "),
+        (r"\bmm\b", " mom "),
+        (r"\bqq\b", " qoq "),
+        (r"\bmfg\b", " manufacturing "),
+        (r"\binflation rate\b", " cpi "),
         (r"\bconsumer price index\b", "cpi"),
         (r"\bproducer price index\b", "ppi"),
         (r"\bfederal funds rate\b|\bfed interest rate decision\b", "fed policy rate"),
@@ -521,6 +526,9 @@ def _title_tokens(title):
         t=re.sub(pattern, replacement, t)
     tokens=set(re.findall(r"[a-z0-9]+", t))
     tokens.discard("index")
+    # نشانِ بازاریابیِ S&P Global در عنوان‌های TradingView هویت نیست.
+    for noise in ("global", "s", "p"):
+        tokens.discard(noise)
     # Legacy TE shorthand is explicitly supported, not general one-word overlap.
     if "ppi" in tokens: tokens.discard("manufacturing")
     return tokens
@@ -529,6 +537,32 @@ def _title_tokens(title):
 def _titles_match(te_name, ff_title):
     te, ff=_title_tokens(te_name), _title_tokens(ff_title)
     return bool(te and ff and te==ff)
+
+
+# FF آلمان/فرانسه/ایتالیا را با EUR می‌دهد و تفکیکشان فقط در عنوانِ خبر است
+# («German Flash Manufacturing PMI»)؛ ردیفِ TV کشورِ جدا دارد (src=DE/FR/IT).
+_SRC_ADJ={"DE":"german","FR":"french","IT":"italian","GB":"british"}
+
+
+def _row_matches(r, ff_title):
+    """آیا نامِ ردیفِ Actual (عنوان یا alias/indicator) با عنوانِ FF یکی است؟
+
+    تطبیق دقیقِ مجموعهٔ واژه‌هاست؛ فقط صفتِ کشورِ ردیف (DE⇒german و…) می‌تواند
+    به واژه‌های ردیف اضافه شده باشد تا «German/French Flash PMI» از هم جدا بمانند.
+    """
+    want=_title_tokens(ff_title)
+    if not want: return False
+    names=(r.get("event"), r.get("alias"))
+    adj=_SRC_ADJ.get((r.get("src") or "").upper())
+    exact=any(_title_tokens(n)==want for n in names)
+    # DE/FR/IT فقط با صفتِ کشور در عنوانِ FF تطبیق می‌خورند، وگرنه «Flash
+    # Manufacturing PMI»ِ منطقهٔ یورو با ردیفِ آلمان یا فرانسه قاطی می‌شود.
+    if exact and adj in ("german", "french", "italian") and adj not in want:
+        return False
+    if exact: return True
+    if adj:
+        return any(_title_tokens(n) and _title_tokens(n)|{adj}==want for n in names)
+    return False
 
 
 def archive(hours=6):
