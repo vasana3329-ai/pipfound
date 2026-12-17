@@ -5265,18 +5265,21 @@ window.__pipfoundBooted = true;
     b.setAttribute("title", tt);
     b.setAttribute("aria-label", tt);
   }
+  var FA_TITLE = document.title || "";
   function applyLang(v){
     lang = (v === "en") ? "en" : "fa";
     var de = document.documentElement;
     if (lang === "en"){
       de.setAttribute("lang", "en");
       de.setAttribute("dir", "ltr");
+      try{ document.title = trOne(FA_TITLE); }catch(e){}
       trTree(document.body);
       startObs();
     } else {
       if (obs){ obs.disconnect(); obs = null; }
       de.setAttribute("lang", "fa");
       de.setAttribute("dir", "rtl");
+      try{ document.title = FA_TITLE; }catch(e){}
       restoreFa();
     }
     updateBtn();
@@ -5961,18 +5964,21 @@ setInterval(load, 60000);
     b.setAttribute("title", tt);
     b.setAttribute("aria-label", tt);
   }
+  var FA_TITLE = document.title || "";
   function applyLang(v){
     lang = (v === "en") ? "en" : "fa";
     var de = document.documentElement;
     if (lang === "en"){
       de.setAttribute("lang", "en");
       de.setAttribute("dir", "ltr");
+      try{ document.title = trOne(FA_TITLE); }catch(e){}
       trTree(document.body);
       startObs();
     } else {
       if (obs){ obs.disconnect(); obs = null; }
       de.setAttribute("lang", "fa");
       de.setAttribute("dir", "rtl");
+      try{ document.title = FA_TITLE; }catch(e){}
       restoreFa();
     }
     updateBtn();
