@@ -5,7 +5,7 @@
 
 [![pipfound health guard](https://github.com/vasana3329-ai/pipfound/actions/workflows/selfcheck.yml/badge.svg)](https://github.com/vasana3329-ai/pipfound/actions/workflows/selfcheck.yml)
 
-رابطِ کاربری، پیام‌ها و خروجیِ تحلیل **کاملاً فارسی** است.
+رابطِ کاربری، پیام‌ها و خروجیِ تحلیل **دو‌زبانه است: فارسی (پیش‌فرض) و انگلیسی**. با دکمهٔ کوچکِ زبان در نوارِ بالا (`EN` / `فارسی`) جابه‌جا می‌شوی؛ انتخاب در مرورگر ذخیره می‌شود. برای باز کردنِ مستقیمِ انگلیسی، `?lang=en` را به آدرس اضافه کن.
 
 ---
 
@@ -149,3 +149,10 @@ CI روی گیت‌هاب (`.github/workflows/selfcheck.yml`) روی هر PR و 
 ## مجوز
 
 این مخزن در حالِ حاضر فایلِ مجوز ندارد. تا وقتی مجوزی اضافه نشود، حقِ نشر و استفاده محفوظ است؛ اگر می‌خواهی کسِ دیگری بتواند از این کد استفاده کند، یک `LICENSE` (مثلاً MIT) اضافه کن.
+
+
+---
+
+## English (short)
+
+**pipfound** is a self-hosted Smart Money (SMC/ICT) analysis web app and installable PWA. It runs fully on your machine with the Python standard library and needs no API key. The interface is **bilingual: Persian (default) and English**. Use the language button (`EN` / `فارسی`) in the top bar, or open `/?lang=en` on the analyzer and `/fundamental?lang=en` on the news page. The choice is saved in your browser.
