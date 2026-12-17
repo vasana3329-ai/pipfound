@@ -2393,9 +2393,10 @@ _I18N_B64 = (
     "epU3R7U5Fr6BSiK8ehe4rrnFwWU4q6AwOALv1kZytE82lGnSIvIHWotBU6kPPDh+TO6YVdQobaGU0XA0Zv/08h9nuCR4ORw0f/gg2UPtDJYM+WHIZ9D5ltjG"
     "0m3Mxre056CVIfzp8D0FubSlbq/HrL5+hvKKxLRvcadiBFO5UbzNgrJByS16yXkzMf0ZAga6qS528BXH6IYyFUhouzEJF8T1Aqta8JHMbfcDhvmo4UEiPB5v"
     "ejnJm2rXlvjRyqIlXisBt4ItkkmWvtfJjDhvLAQM3qSoY+IWHbbjaJOQOBmiirQWWSM2QlONMg0OpPUasCdbZAQ2Gz/PxqjW0n9mpN26ZEH1ObzxhnyT8SxW"
-    "/42Anss0UvfjrII3Nh5WgecrV/zuww+8vBthzcX7lQtTv0sWustkXJD5z9yp6hGLYlAm8gk+4JNRJmvQOTta2lDDqkBaTQJW6y6IF/a2wELZIms/vlgXZmtB"
-    "fa2XkfcGtkoRSTxgt+B64U4KAsEciobmnlPeSyfSEM6xwDrlnUwrNzf5t3uG++SfWamDPOHnGElkleRTcc5msWEekA/EefAa/RSKItIVlxv6bX/94kZSW18T"
-    "TVVA4PJfWDyFIi/3fC5To1Qv56+GJIeygyeoEOgpJdcLY1EOQkM5MhYdC6NSjOJXEvgjbNXwr8QegR/7QBUjVC2z36Ag/YTbRYBPtfF/AQV7TNE="
+    "/42Anss0UvfjrII3Nh5WgecrV/zuww+8vBthzcX7lQtTv0sWustkXJD5z9yp6hGLYlAm8gk+4JMjgI/BdPGqhDTSdw3ARwiyIr0TMGWDOY+YWEIUunF7jcRi"
+    "i84HRrTKXY9AIQ2O1NwiIEI5SR9S1Wzofmv7HLh5eVCiS25GeJW0sdzQK4AA2KBzdrS0oVZcgWichOLWNxFvxRseCxmNTAv5Yl1Yhwq6cr2MXEWwCYwY6QH7"
+    "INcLd1KQPuYgO7QtnfJeOpE6co6l4ynvZFohvcm/3XP3J//MSoXnCT/HiD2r2KDKjjaLUICAViGeitfop1B8lK64rNcHNOsXN5La+pqoxQK2mP/CsjAUU7rn"
+    "c5lawHo5fzWkb5QdPEFfQU8puV4YZXN4HQqtsZxaGG9jfrKSwB8hCIF/JfYI/NiH4Bh7awPhBqUfJ9z+CEyxjf8LIfe7RA=="
 )
 
 
@@ -3674,8 +3675,11 @@ async function jfetch(url, ms, onTick){
 
 async function run(){
   const sym=symIn.value.trim();
-  if(!sym){symIn.focus();return false;}
+  if(!sym){symIn.focus();
+    res.innerHTML='<div class="err">اول نامِ نماد را وارد کن یا از فهرست انتخاب کن — مثلِ XAUUSD.</div>';
+    return false;}
   goBtn.disabled=true;
+  goBtn.textContent="در حال تحلیل…";
   const paint=s=>{
     const hint = s>=15 ? " — شبکه کند است؛ همان چهار تایم‌فریم موازی خوانده می‌شوند" : "";
     res.innerHTML=`<div class="status">در حالِ تحلیلِ دیتای زنده… ${s} ثانیه${hint} <span class="spin"></span></div>`;
@@ -3692,7 +3696,7 @@ async function run(){
       ? `<div class="err">تحلیل بیش از ${Math.round(ANALYZE_TIMEOUT_MS/1000)} ثانیه طول کشید و قطع شد — یعنی شبکه‌ی همین لحظه کند است. یک‌بارِ دیگر بزن؛ داده‌ی خوانده‌شده حالا کش شده و همان کلیک دوم سریع است.</div>`
       : `<div class="err">ارتباط با سرور ناموفق بود: ${pfEscape(err)}</div>`;
     return false;
-  }finally{goBtn.disabled=false;}
+  }finally{goBtn.disabled=false;goBtn.textContent="تحلیل کن";}
 }
 
 function render(d){
