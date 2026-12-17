@@ -5,7 +5,7 @@
 
 [![pipfound health guard](https://github.com/vasana3329-ai/pipfound/actions/workflows/selfcheck.yml/badge.svg)](https://github.com/vasana3329-ai/pipfound/actions/workflows/selfcheck.yml)
 
-رابطِ کاربری، پیام‌ها و خروجیِ تحلیل **کاملاً فارسی** است.
+رابطِ کاربری، پیام‌ها و خروجیِ تحلیل **دو‌زبانه است: فارسی (پیش‌فرض) و انگلیسی**. با دکمهٔ کوچکِ زبان در نوارِ بالا (`EN` / `فارسی`) جابه‌جا می‌شوی؛ انتخاب در مرورگر ذخیره می‌شود. برای باز کردنِ مستقیمِ انگلیسی، `?lang=en` را به آدرس اضافه کن (مثلاً `http://127.0.0.1:8787/?lang=en`).
 
 ---
 
@@ -34,7 +34,7 @@ python3 app.py --port 9000     # پورتِ دلخواه
 python3 app.py --no-autorestart
 ```
 
-سپس در مرورگر `http://127.0.0.1:8787` را باز کن. برای نصبِ PWA، از همان صفحه «افزودن به صفحهٔ اصلی»/نصب را بزن؛ سرویس‌ورکر پوسته را پیش‌کش می‌کند و **دادهٔ زنده هرگز کش نمی‌شود**.
+سپس در مرورگر `http://127.0.0.1:8787` را باز کن. برای زبانِ انگلیسی یا `http://127.0.0.1:8787/?lang=en` را باز کن یا از دکمهٔ زبان در بالای صفحه استفاده کن. برای نصبِ PWA، از همان صفحه «افزودن به صفحهٔ اصلی»/نصب را بزن؛ سرویس‌ورکر پوسته را پیش‌کش می‌کند و **دادهٔ زنده هرگز کش نمی‌شود**.
 
 ---
 
@@ -157,3 +157,12 @@ CI روی گیت‌هاب (`.github/workflows/selfcheck.yml`) روی هر PR و 
 ## مجوز
 
 این مخزن در حالِ حاضر فایلِ مجوز ندارد. تا وقتی مجوزی اضافه نشود، حقِ نشر و استفاده محفوظ است؛ اگر می‌خواهی کسِ دیگری بتواند از این کد استفاده کند، یک `LICENSE` (مثلاً MIT) اضافه کن.
+
+
+---
+
+## English (short)
+
+**pipfound** is a self-hosted Smart Money (SMC/ICT) analysis web app and installable PWA. It runs fully on your machine with the Python standard library and needs no API key. The interface is **bilingual: Persian (default) and English**. Use the language button (`EN` / `فارسی`) in the top bar, or open `/?lang=en` on the analyzer and `/fundamental?lang=en` on the news page. The choice is saved in your browser.
+
+Run it with `python3 app.py` and open `http://127.0.0.1:8787`. The default bind is `127.0.0.1`; LAN mode needs the explicit flag, HTTPS and an access token.
