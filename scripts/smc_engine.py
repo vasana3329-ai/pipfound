@@ -98,10 +98,36 @@ def is_stock(s):
     """
     return 1 <= len(s) <= 5 and s.isalpha()
 
-def http_get(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=20, context=_CTX) as r:
-        return json.loads(r.read().decode())
+def http_get(url, attempts=3):
+    """GET + JSON با تلاشِ مجدد روی خطاهای گذرا (۴۲۹/۵xx/timeout/شبکه).
+
+    Yahoo محدودیتِ نرخ دارد و گاهی ۴۲۹ یا timeout می‌دهد؛ یک شکستِ تکی نباید
+    کلِ تحلیل را بی‌نتیجه کند. تلاش‌ها با تأخیرِ تصاعدی (۱، ۲، ۴ ثانیه) انجام
+    می‌شوند و فقط روی خطاهای گذرا تکرار می‌کنند، نه روی ۴xxِ دیگر.
+    """
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=20, context=_CTX) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:
+            last = e
+            # فقط خطاهای گذرا را تکرار کن
+            retryable = False
+            code = getattr(e, "code", None)
+            if code is None and hasattr(e, "reason"):
+                # urllib.error.URLError → e.reason ممکن است HTTPError باشد
+                code = getattr(e.reason, "code", None)
+            if code in (429, 500, 502, 503, 504):
+                retryable = True
+            elif isinstance(e, (TimeoutError, urllib.error.URLError)):
+                retryable = True
+            if not retryable or i == attempts - 1:
+                raise
+            time.sleep(1 * (2 ** i))
+    if last is not None:
+        raise last
 
 # نگاشتِ نمادِ اسپاتِ فلزات → gold-api.com (رایگان، بدون کلید)
 _SPOT_MAP = {"XAUUSD":"XAU","GOLD":"XAU","XAU":"XAU",

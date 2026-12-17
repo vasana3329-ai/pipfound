@@ -670,12 +670,21 @@ def analyze(symbol, style):
         _fmacro = _ex.submit(_macro_part)
         _fsmt = _ex.submit(_smt_part)
         try:
-            macro = _fmacro.result()
-        except Exception:
+            macro = _fmacro.result(timeout=25)
+        except Exception as _e:
+            # ماکرو/تقویم نباید تحلیل را معطل کند؛ در صورتِ تأخیر، بدونِ آن ادامه بده
+            try:
+                _fmacro.cancel()
+            except Exception:
+                pass
             macro = None
         try:
-            smt_block = _fsmt.result()
+            smt_block = _fsmt.result(timeout=25)
         except Exception as _e:
+            try:
+                _fsmt.cancel()
+            except Exception:
+                pass
             smt_block = {"available": False, "partners": [], "checked": None,
                          "error": str(_e)}
     r["macro"] = macro
@@ -6812,6 +6821,9 @@ def main():
               % _REV_WATCH["interval"])
     else:
         print("   ♻️ ری‌استارتِ خودکارِ کهنه: خاموش")
+    # صفِ اتصالِ بزرگ‌تر: درخواست‌های هم‌زمان (تحلیل + وضعیتِ داده + بک‌تست + پس‌زمینه)
+    # نباید به‌خاطرِ صفِ پیش‌فرضِ ۵تایی با «Connection reset by peer» رد شوند.
+    ThreadingHTTPServer.request_queue_size = 128
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     url = f"http://{a.host}:{a.port}"
     # حالتِ LAN: HTTPSِ خودگواهی‌شده برای نصبِ PWA (سافاریِ iOS فقط روی https نصب می‌کند)
