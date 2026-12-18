@@ -111,6 +111,14 @@ def ote_zone(pd, direction, price):
 
 def score(symbol, tfs, d=None):
     d = scan(symbol, tfs) if d is None else d
+    # اگر همه‌ی تایم‌فریم‌ها خطا داده باشند (شبکه/نمادِ نامعتبر/بدونِ کندل)، نباید
+    # کارتِ «بدونِ معامله»ی موفق برگردد — خطای صریح برمی‌گردانیم تا کاربر بداند
+    # تحلیل انجام نشده، نه اینکه سیگنالی نیست.
+    if d and all((not isinstance(x, dict)) or ("error" in x) for x in d.values()):
+        detail = "; ".join(
+            f"{tf}: {(d.get(tf) or {}).get('error') if isinstance(d.get(tf), dict) else 'نامعتبر'}"
+            for tf in list(d.keys())[:2])
+        return {"error": f"دریافتِ داده برای همه‌ی تایم‌فریم‌ها ناموفق بود — {detail}"}
     htf, mtf = tfs[0], tfs[1] if len(tfs) > 1 else tfs[0]
     ltf = tfs[-1]
 

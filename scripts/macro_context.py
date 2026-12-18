@@ -495,8 +495,33 @@ def session_focus_now():
             out.append({"session":name,"strong_movers":SESSION_FOCUS[name]})
     return out
 
+def _et_offset_hours(dt_utc):
+    """آفستِ ساعتِ نیویورک (۴ تابستان / ۵ زمستان) برای یک لحظه‌ی UTC.
+
+    قبلاً همیشه ۴ ساعت کم می‌شد؛ در ماه‌های زمستان (EST) ساعتِ نیویورک یک
+    ساعت جلوتر از واقع می‌نشست و مرزِ سشن‌ها/گیتِ خبر یک ساعت جابه‌جا می‌شد.
+    """
+    y = dt_utc.year
+    mar1 = datetime.datetime(y, 3, 1, tzinfo=datetime.timezone.utc)
+    first_sun_mar = 1 + (6 - mar1.weekday()) % 7
+    dst_start = datetime.datetime(y, 3, first_sun_mar + 7, 7, 0, tzinfo=datetime.timezone.utc)
+    nov1 = datetime.datetime(y, 11, 1, tzinfo=datetime.timezone.utc)
+    first_sun_nov = 1 + (6 - nov1.weekday()) % 7
+    dst_end = datetime.datetime(y, 11, first_sun_nov, 6, 0, tzinfo=datetime.timezone.utc)
+    return 4 if dst_start <= dt_utc < dst_end else 5
+
+
+def _to_et(dt):
+    """یک datetimeِ آگاه (یا UTCِ فرضی) → زمانِ نیویورک با آفستِ DSTِ درست."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    du = dt.astimezone(datetime.timezone.utc)
+    return du - datetime.timedelta(hours=_et_offset_hours(du))
+
+
 def now_et():
-    return datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=4)
+    du = datetime.datetime.now(datetime.timezone.utc)
+    return du - datetime.timedelta(hours=_et_offset_hours(du))
 
 def active_sessions():
     et=now_et(); hm=et.hour*60+et.minute; out=[]
@@ -514,6 +539,7 @@ def today_events(cal, ccys=None):
             dt=datetime.datetime.fromisoformat(e["date"])  # has -04:00 offset
         except Exception:
             continue
+        dt = _to_et(dt)
         if dt.date()!=today: continue
         if ccys and "ALL" not in ccys and e.get("country") not in ccys: continue
         out.append({"time":dt.strftime("%H:%M ET"),"ccy":e.get("country"),
@@ -527,7 +553,7 @@ def upcoming_high_impact(cal, ccys=None, hours=48):
         if e.get("impact")!="High": continue
         try: dt=datetime.datetime.fromisoformat(e["date"])
         except Exception: continue
-        dt_et=dt.astimezone(datetime.timezone(datetime.timedelta(hours=-4)))
+        dt_et=_to_et(dt).replace(tzinfo=datetime.timezone.utc)
         naive=dt_et.replace(tzinfo=None)
         if not (et.replace(tzinfo=None)<=naive<=horizon.replace(tzinfo=None)): continue
         if ccys and "ALL" not in ccys and e.get("country") not in ccys: continue
@@ -542,7 +568,7 @@ def news_gate(cal, ccys):
         if e.get("impact") not in ("High","Medium"): continue
         try: dt=datetime.datetime.fromisoformat(e["date"])
         except Exception: continue
-        dt_et=dt.astimezone(datetime.timezone(datetime.timedelta(hours=-4))).replace(tzinfo=None)
+        dt_et=_to_et(dt).replace(tzinfo=None)
         mins=(dt_et-et).total_seconds()/60
         if ccys and "ALL" not in ccys and e.get("country") not in ccys: continue
         if -30<=mins<=60:

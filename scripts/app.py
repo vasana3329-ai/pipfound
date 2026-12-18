@@ -12,7 +12,7 @@
 
 هستهٔ تحلیل همان confluence.py + smc_engine.py + macro_context.py است.
 """
-import sys, os, json, argparse, traceback, threading, time, datetime, re, hashlib, subprocess, hmac
+import sys, os, json, argparse, traceback, threading, time, datetime, re, hashlib, subprocess, hmac, contextlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -27,6 +27,7 @@ _ALLOWED_IMG = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
                 "webp": "image/webp", "gif": "image/gif"}
 _MAX_UPLOAD = 12 * 1024 * 1024  # 12MB
 _MAX_IMPORT = 16 * 1024 * 1024  # 16MB — سقفِ فایلِ پشتیبانِ JSON (برون‌بری/درون‌بری)
+_MAX_JSON = 2 * 1024 * 1024      # 2MB — سقفِ بدنه‌ی JSON در اندپوینت‌های معمولی
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import confluence as C
@@ -55,6 +56,7 @@ try:
     import smt as SMT          # SMT دایورجنس: شکستِ همبستگیِ دو نمادِ همبسته
 except Exception:
     RK = None
+    SMT = None
 try:
     import backup as BK        # برون‌بری/درون‌بریِ دادهٔ کاربر (ژورنال/آلارم/تنظیمات)
 except Exception:
@@ -230,6 +232,12 @@ def _journal_migrate(path):
             for r in rows:
                 w.writerow({f: r.get(f, "") for f in fields})
     return added
+
+
+# قفلِ نوشتن/ثبتِ ژورنال: هم `cmd_add` (که فایل را می‌خواند و بازنویسی می‌کند)
+# و هم درون‌بری/بازنویسی نباید هم‌زمان اجرا شوند، وگرنه یک ثبت، ردیفِ دیگری را
+# از دست می‌دهد و ضبطِ موقتِ stdout هم بینِ درخواست‌ها قاطی می‌شود.
+_journal_lock = threading.Lock()
 
 
 def _journal_write(rows, fields=None):
@@ -652,6 +660,9 @@ def analyze(symbol, style):
         عمداً همین‌جاست نه در confluence: به دانلودِ نمادِ دوم نیاز دارد (شبکه)
         و بک‌تست نباید به‌خاطرِ SMT عوض شود. هر خطایی = بدونِ SMT، نه شکست.
         """
+        if SMT is None:
+            return {"available": False, "partners": [], "checked": None,
+                    "error": "ماژولِ SMT بار نشد"}
         try:
             if _dir:
                 def _smt_fetch(sym):
@@ -666,12 +677,17 @@ def analyze(symbol, style):
 
     macro = None
     smt_block = None
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipfound-ana") as _ex:
+    # استخر را عمداً در `with` نمی‌گذاریم: `__exit__`ِ ThreadPoolExecutor با
+    # wait=True منتظرِ کارهای تمام‌نشده می‌مانَد و سقفِ زمانیِ ۲۵ ثانیه را بی‌اثر
+    # می‌کند (یک واکشیِ کند باز هم کلِ تحلیل را معلق نگه می‌داشت).
+    _ex = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipfound-ana")
+    try:
         _fmacro = _ex.submit(_macro_part)
         _fsmt = _ex.submit(_smt_part)
+        _deadline = time.monotonic() + 25.0
         try:
-            macro = _fmacro.result(timeout=25)
-        except Exception as _e:
+            macro = _fmacro.result(timeout=max(0.01, _deadline - time.monotonic()))
+        except Exception:
             # ماکرو/تقویم نباید تحلیل را معطل کند؛ در صورتِ تأخیر، بدونِ آن ادامه بده
             try:
                 _fmacro.cancel()
@@ -679,7 +695,7 @@ def analyze(symbol, style):
                 pass
             macro = None
         try:
-            smt_block = _fsmt.result(timeout=25)
+            smt_block = _fsmt.result(timeout=max(0.01, _deadline - time.monotonic()))
         except Exception as _e:
             try:
                 _fsmt.cancel()
@@ -687,6 +703,11 @@ def analyze(symbol, style):
                 pass
             smt_block = {"available": False, "partners": [], "checked": None,
                          "error": str(_e)}
+    finally:
+        try:
+            _ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            _ex.shutdown(wait=False)
     r["macro"] = macro
     r["smt"] = smt_block
     # چراغِ زنده‌ی چهار ستاپِ اسکلپ (سبز/زرد/قرمز) — از روی چک‌لیستِ همان تحلیل
@@ -773,9 +794,13 @@ _alarms_lock = threading.Lock()
 
 
 def _load_alarms():
+    """فهرستِ آلارم‌ها؛ فایلِ خراب/غیرفهرست → فهرستِ خالی (نه استثنا در کارگر)."""
     try:
         with open(ALARMS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        return [a for a in data if isinstance(a, dict)]
     except Exception:
         return []
 
@@ -844,8 +869,9 @@ def _notify_mac(title, message):
         return
     try:
         import subprocess
-        t = title.replace('"', "'")
-        m = message.replace('"', "'")
+        # بک‌اسلش/خطِ تازه در متنِ AppleScript رشته را می‌شکند؛ پاک‌سازی قبل از ساختِ اسکریپت
+        t = str(title).replace("\\", " ").replace('"', "'").replace("\n", " ").replace("\r", " ")
+        m = str(message).replace("\\", " ").replace('"', "'").replace("\n", " ").replace("\r", " ")
         subprocess.run(
             ["osascript", "-e",
              f'display notification "{m}" with title "{t}" sound name "Glass"'],
@@ -873,7 +899,8 @@ def _alarm_worker():
         try:
             with _alarms_lock:
                 alarms = _load_alarms()
-            changed = False
+            updates = {}
+            check_time = time.strftime("%Y-%m-%d %H:%M:%S")
             for a in alarms:
                 if a.get("triggered") or not a.get("active", True):
                     continue
@@ -886,16 +913,16 @@ def _alarm_worker():
                 # فقط وقتی قیمت واقعاً تکان خورده «تغییر» حساب می‌شود؛ وگرنه
                 # هر دور ۹۰ ثانیه‌ای بی‌دلیل کلِ alarms.json روی دیسک بازنویسی می‌شد.
                 _prev_px = _alarm_num(a.get("last_price"))
-                a["last_price"] = round(px, 5)
-                a["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                upd = {"last_price": round(px, 5)}
                 if _prev_px is None or abs(_prev_px - px) > max(1e-9, abs(px) * 1e-4):
-                    changed = True
+                    upd["last_check"] = check_time
                 hit = False
+                reason = ""
                 if a.get("mode") == "ote":
                     lo, hi = _alarm_num(a.get("low")), _alarm_num(a.get("high"))
                     if lo is not None and hi is not None and lo <= hi and lo <= px <= hi:
                         hit = True
-                        a["hit_reason"] = f"قیمت {round(px,5)} واردِ ناحیه‌ی OTE ({lo}–{hi}) شد"
+                        reason = f"قیمت {round(px,5)} واردِ ناحیه‌ی OTE ({lo}–{hi}) شد"
                 elif a.get("mode") == "price":
                     tgt = _alarm_num(a.get("target"))
                     d = a.get("cross", "any")
@@ -903,18 +930,42 @@ def _alarm_worker():
                         if (d == "above" and px >= tgt) or (d == "below" and px <= tgt) \
                            or (d == "any" and abs(px - tgt) <= abs(tgt) * 0.0003):
                             hit = True
-                            a["hit_reason"] = f"قیمت {round(px,5)} به هدفِ {tgt} رسید"
+                            reason = f"قیمت {round(px,5)} به هدفِ {tgt} رسید"
                 if hit:
-                    a["triggered"] = True
-                    a["triggered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    changed = True
-                    _nt = (f"pipfound — {sym} به هدفِ قیمتی رسید"
-                           if a.get("mode") == "price"
-                           else f"pipfound — {sym} به ناحیه‌ی OTE رسید")
-                    _notify_mac(_nt, a.get("hit_reason", f"قیمت {round(px,5)}"))
-            if changed:
+                    upd["triggered"] = True
+                    upd["triggered_at"] = check_time
+                    upd["hit_reason"] = reason
+                upd["__id__"] = str(a.get("id"))
+                if len(upd) > 2:
+                    updates[str(a.get("id"))] = upd
+            if updates:
+                fired = []
+                # بازخوانی و ادغام زیرِ قفل: آلارمی که کاربر همان‌وسط افزوده یا حذف
+                # کرده نباید با نسخه‌ی کهنهٔ این دور بازنویسی/پاک شود.
                 with _alarms_lock:
-                    _save_alarms(alarms)
+                    cur = _load_alarms()
+                    changed = False
+                    for a in cur:
+                        upd = updates.get(str(a.get("id")))
+                        if not upd:
+                            continue
+                        was_trig = bool(a.get("triggered"))
+                        for k, v in upd.items():
+                            if k == "__id__":
+                                continue
+                            if a.get(k) != v:
+                                a[k] = v
+                                changed = True
+                        if not was_trig and a.get("triggered"):
+                            fired.append((str(a.get("symbol") or ""), a.get("mode"),
+                                          a.get("hit_reason") or f"قیمت {round(px,5)}"))
+                    if changed:
+                        _save_alarms(cur)
+                for sym, mode, reason in fired:
+                    _nt = (f"pipfound — {sym} به هدفِ قیمتی رسید"
+                           if mode == "price"
+                           else f"pipfound — {sym} به ناحیه‌ی OTE رسید")
+                    _notify_mac(_nt, reason)
         except Exception:
             traceback.print_exc()
         time.sleep(90)
@@ -937,9 +988,24 @@ def _shots_meta_file():
 def _load_shots():
     try:
         with open(_shots_meta_file(), "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        return [s for s in data if isinstance(s, dict)]
     except Exception:
         return []
+
+
+def _shot_path(file_name):
+    """مسیرِ امنِ فایلِ اسکرین‌شات داخلِ SHOTS_DIR؛ نامِ خارج از پوشه → None."""
+    name = str(file_name or "")
+    if not name or os.path.basename(name) != name:
+        return None
+    root = os.path.abspath(SHOTS_DIR)
+    fp = os.path.abspath(os.path.join(root, name))
+    if os.path.dirname(fp) != root:
+        return None
+    return fp
 
 
 def _save_shots(shots):
@@ -3098,7 +3164,9 @@ html[dir="ltr"] .back{display:inline-block}
 window.addEventListener("error", e=>{
   const r=document.getElementById("result");
   if(r && !r.innerHTML.trim()){
-    r.innerHTML='<div class="err">خطای جاوااسکریپت: '+ (e.message||"نامشخص") +'</div>';
+    const d=document.createElement("div"); d.className="err";
+    d.textContent="خطای جاوااسکریپت: "+(e.message||"نامشخص");
+    r.appendChild(d);
   }
 });
 const SUGGESTIONS = __SUGGESTIONS__;
@@ -3106,6 +3174,9 @@ const SYMBOL_GROUPS = __SYMBOL_GROUPS__;
 let style = "day";
 
 const $ = s => document.querySelector(s);
+// فرارِ HTML برای هر متنی که از کاربر/سرور می‌آید (نماد، یادداشت، خطا، ...) —
+// بدونِ این، یادداشتِ اسکرین‌شات یا نامِ نماد داخلِ innerHTML به‌شکلِ HTML اجرا می‌شد.
+const pfEsc = s => String(s==null?"":s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const symIn = $("#sym"), goBtn = $("#go"), res = $("#result");
 
 // datalist + chips
@@ -3370,7 +3441,8 @@ if(refreshBtn){
     rfSay("در حالِ بروزرسانی…");
     let ok=false;
     try{
-      await run();
+      const ran = await run();
+      if(ran === false) throw new Error("analysis failed");
       ok=true;
       refreshBtn.classList.add("ok");
       refreshBtn.title="بروزرسانی شد — «"+sym+"» با دیتای تازه دوباره تحلیل شد.";
@@ -3417,11 +3489,12 @@ btSug.onclick = async ()=>{
     $("#btFrom").value=d.suggested_from;
     $("#btTo").value=d.suggested_to;
     btSugHint.className="btsughint ok";
+    const escD = k => pfEsc(d[k]);
     btSugHint.innerHTML=
-      `برای عمقِ پیمایشِ <b>${d.walk}</b> کندلِ <b>${d.ltf}</b> (${d.timeframes.join(" ")})، `+
-      `حداقلِ تاریخِ معتبر <b>${d.suggested_from}</b> است و تا <b>${d.suggested_to}</b> داده هست. `+
-      `کهن‌ترین دیتای در دسترس: ${d.data_from}. `+
-      `<span class="sugpick" id="pickFull">استفاده از کلِ دیتا (${d.data_from} → ${d.data_to})</span>`;
+      `برای عمقِ پیمایشِ <b>${pfEsc(d.walk)}</b> کندلِ <b>${pfEsc(d.ltf)}</b> (${pfEsc((d.timeframes||[]).join(" "))})، `+
+      `حداقلِ تاریخِ معتبر <b>${pfEsc(d.suggested_from)}</b> است و تا <b>${pfEsc(d.suggested_to)}</b> داده هست. `+
+      `کهن‌ترین دیتای در دسترس: ${escD("data_from")}. `+
+      `<span class="sugpick" id="pickFull">استفاده از کلِ دیتا (${escD("data_from")} → ${escD("data_to")})</span>`;
     const pf=document.getElementById("pickFull");
     if(pf) pf.onclick=()=>{ $("#btFrom").value=d.data_from; $("#btTo").value=d.data_to; };
   }catch(err){ btSugHint.className="btsughint"; btSugHint.textContent="ارتباط با سرور ناموفق بود: "+err; }
@@ -3447,10 +3520,10 @@ async function runBacktest(){
     if(tfs)  qs.set("tfs", tfs);
     const r=await fetch(`/api/backtest?${qs.toString()}`);
     const d=await r.json();
-    if(d.error){btRes.innerHTML=`<div class="err">خطا در بک‌تستِ «${sym}»: ${d.error}</div>`;return;}
+    if(d.error){btRes.innerHTML=`<div class="err">خطا در بک‌تستِ «${pfEsc(sym)}»: ${pfEsc(d.error)}</div>`;return;}
     renderBacktest(d);
   }catch(err){
-    btRes.innerHTML=`<div class="err">ارتباط با سرور ناموفق بود: ${err}</div>`;
+    btRes.innerHTML=`<div class="err">ارتباط با سرور ناموفق بود: ${pfEsc(String(err))}</div>`;
   }finally{btBtn.disabled=false;}
 }
 
@@ -3462,8 +3535,8 @@ function renderBacktest(d){
   (d.trade_log||[]).slice(-15).reverse().forEach(t=>{
     const win = t.result==="win";
     rows+=`<tr>
-      <td>${t.time}</td>
-      <td>${t.dir}</td>
+      <td>${pfEsc(t.time)}</td>
+      <td>${pfEsc(t.dir)}</td>
       <td>${t.entry_type==="market"?"بازار":"لیمیت OTE"}</td>
       <td>${t.entry}</td><td>${t.sl}</td><td>${t.tp}</td>
       <td style="color:${win?'var(--good)':'var(--bad)'}">${win?"برد":"باخت"}</td>
@@ -3483,14 +3556,14 @@ function renderBacktest(d){
   let sampleBanner="";
   if(d.sample && !d.sample.ok){
     const cls = d.sample.level==="empty" ? "err" : "warn";
-    sampleBanner=`<div class="${cls}" style="margin:8px 0">⚠️ ${d.sample.msg}</div>`;
+    sampleBanner=`<div class="${cls}" style="margin:8px 0">⚠️ ${pfEsc(d.sample.msg)}</div>`;
   } else if(d.sample && d.sample.ok){
-    sampleBanner=`<div style="color:var(--good);font-size:12px;margin:6px 0">✔️ ${d.sample.msg}</div>`;
+    sampleBanner=`<div style="color:var(--good);font-size:12px;margin:6px 0">✔️ ${pfEsc(d.sample.msg)}</div>`;
   }
   // هشدارِ سبکِ کم‌سیگنال برای این نماد (مورد ۴)
   let styleWarn="";
   if(d.style_advice){
-    styleWarn=`<div class="warn" style="margin:8px 0">💡 ${d.style_advice}</div>`;
+    styleWarn=`<div class="warn" style="margin:8px 0">💡 ${pfEsc(d.style_advice)}</div>`;
   }
   // تفکیکِ وین‌ریت بر اساسِ نوعِ ورود و جهت (مورد ۳)
   function segTable(obj, labelMap){
@@ -3524,7 +3597,7 @@ function renderBacktest(d){
     </div>` : "";
   btRes.innerHTML=`
   <div class="plan" style="margin-top:14px">
-    <h3>🔬 نتیجه‌ی بک‌تست — ${d.symbol} · سبک ${d.style} · ${(d.timeframes||[]).join(" ")}</h3>
+    <h3>🔬 نتیجه‌ی بک‌تست — ${pfEsc(d.symbol)} · سبک ${pfEsc(d.style)} · ${pfEsc((d.timeframes||[]).join(" "))}</h3>
     <p style="color:var(--muted);font-size:13px;margin:4px 0 4px">
       این وین‌ریت از همان منطقِ ورودی‌ای می‌آید که اپ الان زنده پیشنهاد می‌دهد
       (walk-forward، بدونِ نگاه به آینده). سیگنال‌های هم‌پوشان حذف شده‌اند.</p>
@@ -3571,7 +3644,7 @@ async function run(){
   const sym=symIn.value.trim();
   if(!sym){symIn.focus();
     res.innerHTML='<div class="err">اول نامِ نماد را وارد کن یا از فهرست انتخاب کن — مثلِ XAUUSD.</div>';
-    return;}
+    return false;}
   goBtn.disabled=true;
   goBtn.textContent="در حال تحلیل…";
   const paint=s=>{
@@ -3581,13 +3654,15 @@ async function run(){
   try{
     const d=await jfetch(`/api/analyze?symbol=${encodeURIComponent(sym)}&style=${style}`,
                          ANALYZE_TIMEOUT_MS, paint);
-    if(d.error){res.innerHTML=`<div class="err">خطا در تحلیلِ «${sym}»: ${d.error}</div>`;return;}
+    if(d.error){res.innerHTML=`<div class="err">خطا در تحلیلِ «${pfEsc(sym)}»: ${pfEsc(d.error)}</div>`;return false;}
     render(d);
     showLiveChart(d.symbol);
+    return true;
   }catch(err){
     res.innerHTML = (err && err.name==="AbortError")
       ? `<div class="err">تحلیل بیش از ${Math.round(ANALYZE_TIMEOUT_MS/1000)} ثانیه طول کشید و قطع شد — یعنی شبکه‌ی همین لحظه کند است. یک‌بارِ دیگر بزن؛ داده‌ی خوانده‌شده حالا کش شده و همان کلیک دوم سریع است.</div>`
-      : `<div class="err">ارتباط با سرور ناموفق بود: ${err}</div>`;
+      : `<div class="err">ارتباط با سرور ناموفق بود: ${pfEsc(String(err))}</div>`;
+    return false;
   }finally{goBtn.disabled=false;goBtn.textContent="تحلیل کن";}
 }
 
@@ -3596,8 +3671,8 @@ function render(d){
   const rows = d.checklist.map(c=>{
     const on = (c.status==="✓"||c.status==="◐");
     return `<tr class="${on?'on':''}">
-      <td class="st" style="color:${stColor(c.status)}">${c.status}</td>
-      <td><div>${c.name}</div><div class="det">${c.detail||""}</div></td>
+      <td class="st" style="color:${stColor(c.status)}">${pfEsc(c.status)}</td>
+      <td><div>${pfEsc(c.name)}</div><div class="det">${pfEsc(c.detail||"")}</div></td>
       <td class="pts">${c.got}/${c.weight}</td>
     </tr>`;
   }).join("");
@@ -3612,7 +3687,7 @@ function render(d){
     const head = st==="open"?"🟢 داده تازه" : st==="closed"?"🔴 بازار بسته است" : "🟡 داده عقب‌تر از حدِ معمول";
     dataHtml=`<div class="datanote ${cls}">
       <b>${head}</b> — آخرین کندلِ بسته: <b>${dd.last_bar_utc} UTC</b> (${dd.tf}) · سنِ داده: <b>${dd.age_human}</b> · نیویورک: ${dd.et_now}
-      ${st!=="open"?`<div class="datanote-why">${dd.reason||""} — پس این تحلیل «آماده‌سازی» است، نه سیگنالِ ورود؛ پلنِ زیر برای سشنِ بعدی است.</div>`:""}
+      ${st!=="open"?`<div class="datanote-why">${pfEsc(dd.reason||"")} — پس این تحلیل «آماده‌سازی» است، نه سیگنالِ ورود؛ پلنِ زیر برای سشنِ بعدی است.</div>`:""}
     </div>`;
   }
 
@@ -3624,8 +3699,8 @@ function render(d){
     const cls = c.diverged ? (c.sweep ? "data-ok" : "data-warn") : "data-closed";
     const ico = c.diverged ? (c.sweep ? "🟢" : "🟡") : "⚪";
     smtHtml = `<div class="datanote ${cls}">
-      <b>${ico} SMT دایورجنس (${c.symbol} ↔ ${c.partner})</b> — ${c.reason}
-      ${c.diverged && !c.sweep ? `<div class="datanote-why">سوئیپِ لیکوئیدیتی روی این نماد تازه نیست — طبقِ مدل، ورود را روی نمادِ سوئیپ‌کننده (${c.symbol === c.symbol ? c.partner : c.symbol}) بگیر.</div>` : ""}
+      <b>${ico} SMT دایورجنس (${pfEsc(c.symbol)} ↔ ${pfEsc(c.partner)})</b> — ${pfEsc(c.reason)}
+      ${c.diverged && !c.sweep ? `<div class="datanote-why">سوئیپِ لیکوئیدیتی روی این نماد تازه نیست — طبقِ مدل، ورود را روی نمادِ سوئیپ‌کننده (${pfEsc(c.partner)}) بگیر.</div>` : ""}
     </div>`;
   } else if (smtBlk && smtBlk.available === false) {
     smtHtml = `<div class="datanote data-closed"><b>⚪ SMT</b> — این نماد در جدولِ جفت‌های همبسته نیست؛ ستاپِ SMT برایش ارزیابی نمی‌شود.</div>`;
@@ -3653,7 +3728,7 @@ function render(d){
     if(warns.length){
       riskHtml = `<div class="riskwarn${rk.blocked?"":" caution"}">
         <b>${rk.blocked?"⛔ محدودیتِ ریسک — ورودِ جدید مجاز نیست":"⚠ هشدارِ ریسک"}</b>
-        <ul>${warns.map(w=>`<li>${w}</li>`).join("")}</ul>${coefLine}
+        <ul>${warns.map(w=>`<li>${pfEsc(w)}</li>`).join("")}</ul>${coefLine}
       </div>`;
     } else if(day.closed_today || day.open_count){
       riskHtml = `<div class="riskwarn quiet">
@@ -3677,15 +3752,16 @@ function render(d){
           : `<span class="badge g-amber">لیمیت در OTE — منتظرِ پولبک</span>`);
     // مهرِ تاییدِ ورودِ اختیاری (مدلِ عرضه/تقاضا: نمره>۷۰٪ + نفوذِ ۳۰٪ + تاییدِ چرخشِ LTF)
     const es = d.entry_stamp || {};
+    const esWhy = (es.reasons||[]).map(pfEsc).join(" · ");
     let stampHtml = "";
     if(es.stamped){
       stampHtml = `<div class="stamp stamp-ok" title="همه‌ی شرایطِ مدلِ عرضه/تقاضا برقرار است — مهرِ تاییدِ ورودِ اختیاری.">
-        ✅ مهرِ تاییدِ ورود (نمره ${es.score_pct}٪ · نفوذِ زون ${es.penetration_pct}٪)
-        <div class="stamp-why">${(es.reasons||[]).join(" · ")}</div></div>`;
+        ✅ مهرِ تاییدِ ورود (نمره ${pfEsc(es.score_pct)}٪ · نفوذِ زون ${pfEsc(es.penetration_pct)}٪)
+        <div class="stamp-why">${esWhy}</div></div>`;
     } else {
       stampHtml = `<div class="stamp stamp-no" title="یک یا چند شرطِ مدلِ عرضه/تقاضا برقرار نیست — ورود توصیه نمی‌شود.">
         ⛔ بدونِ مهرِ تایید — شرایطِ ورود کامل نیست
-        <div class="stamp-why">${(es.reasons||[]).join(" · ")}</div></div>`;
+        <div class="stamp-why">${esWhy}</div></div>`;
     }
     // سایزِ پوزیشن برای همین پلن — از سرمایه/درصدِ ریسکِ پنلِ بالای صفحه
     const sz = (d.risk && d.risk.size) || {};
@@ -3693,7 +3769,7 @@ function render(d){
     if(sz.ok){
       const ccy = sz.account_ccy || "USD";
       const szNotes = (sz.notes||[]).length
-        ? `<div class="sizenote">ℹ ${(sz.notes||[]).join(" · ")}</div>` : "";
+        ? `<div class="sizenote">ℹ ${(sz.notes||[]).map(pfEsc).join(" · ")}</div>` : "";
       sizeHtml = `
       <div class="pgrid" style="margin-top:10px">
         <div class="pcell size"><div class="k">سایزِ پوزیشن${sz.approx?" (تقریبی — تنظیم‌پذیر)":""}</div><div class="v">${sz.size} ${sz.unit_fa}</div></div>
@@ -3705,10 +3781,10 @@ function render(d){
       sizeHtml = `<div class="sizenote">💰 سایزِ پوزیشن محاسبه نشد: ${sz.reason}</div>`;
     }
     planHtml=`<div class="plan">
-      <h3>📌 پلنِ پیشنهادی — تایم‌فریمِ ورود: <b>${d.entry_tf}</b> · سبک: ${d.style} &nbsp; ${et}</h3>
+      <h3>📌 پلنِ پیشنهادی — تایم‌فریمِ ورود: <b>${pfEsc(d.entry_tf)}</b> · سبک: ${pfEsc(d.style)} &nbsp; ${et}</h3>
       ${stampHtml}
       <div class="pgrid">
-        <div class="pcell"><div class="k">جهت</div><div class="v">${p.direction}</div></div>
+        <div class="pcell"><div class="k">جهت</div><div class="v">${pfEsc(p.direction)}</div></div>
         <div class="pcell"><div class="k">ورود</div><div class="v">${fmt(p.entry)}</div></div>
         <div class="pcell"><div class="k">حدِ ضرر</div><div class="v">${fmt(p.sl)}</div></div>
         <div class="pcell rr"><div class="k">ریسک به ریوارد</div><div class="v">۱:${p.rr}</div></div>
@@ -3753,10 +3829,10 @@ function render(d){
 
   let upcoming="";
   if(d.macro && d.macro.upcoming && d.macro.upcoming.length){
-    upcoming=`<div class="upcoming">⚠️ اخبارِ مهمِ پیشِ رو (۴۸س): ${d.macro.upcoming.join(" · ")}</div>`;
+    upcoming=`<div class="upcoming">⚠️ اخبارِ مهمِ پیشِ رو (۴۸س): ${d.macro.upcoming.map(pfEsc).join(" · ")}</div>`;
   }
 
-  const biasStrip = d.bias_by_tf ? Object.entries(d.bias_by_tf).map(([k,v])=>`${k}=${v}`).join(" · ") : "";
+  const biasStrip = d.bias_by_tf ? Object.entries(d.bias_by_tf).map(([k,v])=>`${pfEsc(k)}=${pfEsc(v)}`).join(" · ") : "";
 
   // کارتِ پنجره‌ی سیلوربولت نیویورک — فقط در حالتِ sb_ny نمایش داده می‌شود
   let sbHtml="";
@@ -3787,15 +3863,15 @@ function render(d){
 
   res.innerHTML=`<div class="card">
     <div class="rhead">
-      <div class="sym">${d.symbol}</div>
-      <span class="dir ${dirClass(d.direction)}">${d.direction}</span>
+      <div class="sym">${pfEsc(d.symbol)}</div>
+      <span class="dir ${dirClass(d.direction)}">${pfEsc(d.direction)}</span>
       <span class="price" title="کلوزِ آخرین کندلِ بستهٔ تایم‌فریمِ ورود (نه قیمتِ لحظه‌ایِ کندلِ ناقص).">قیمت: ${fmt(d.last_price)}</span>
       <div class="spacer"></div>
-      <div class="grade" style="background:${gradeColor(d.grade)}">${d.grade}</div>
+      <div class="grade" style="background:${gradeColor(d.grade)}">${pfEsc(d.grade)}</div>
     </div>
     <div class="metaline">
-      <span>سبک: <b>${d.style}</b></span>
-      <span>تایم‌فریم‌ها: <b>${(d.timeframes||[]).join(" ، ")}</b></span>
+      <span>سبک: <b>${pfEsc(d.style)}</b></span>
+      <span>تایم‌فریم‌ها: <b>${pfEsc((d.timeframes||[]).join(" ، "))}</b></span>
       ${biasStrip?`<span>بایاس: <b>${biasStrip}</b></span>`:""}
     </div>
     ${dataHtml}
@@ -3812,7 +3888,7 @@ function render(d){
     ${oteHtml}
     <div style="margin-top:14px">${badges}</div>
     ${upcoming}
-    <div class="verdict">${d.verdict||""}</div>
+    <div class="verdict">${pfEsc(d.verdict||"")}</div>
     <div class="jrnrow">
       <button id="jbtn" class="jbtn" ${d.plan?"":"disabled"} title="این ستاپ را با پلنِ عددی‌اش در ژورنالِ معاملات ثبت کن. تا وقتی پلنِ معتبری نباشد غیرفعال است.">💾 ثبت در ژورنال</button>
       <span id="jmsg" class="jmsg"></span>
@@ -4217,7 +4293,7 @@ async function setOteAlarm(){
     });
     const j = await r.json();
     if(j.error){am.textContent="خطا: "+j.error; am.className="jmsg bad"; ab.disabled=false;}
-    else{am.textContent=`🔔 آلارم فعال شد — با رسیدنِ ${d.symbol} به ناحیه‌ی OTE هشدار می‌گیری`; am.className="jmsg good";}
+    else{am.textContent=`🔔 آلارم فعال شد — با رسیدنِ ${d.symbol} به ناحیه‌ی OTE هشدار می‌گیری`; am.className="jmsg good"; ab.disabled=false;}
   }catch(err){
     am.textContent="ارتباط ناموفق: "+err; am.className="jmsg bad"; ab.disabled=false;
   }
@@ -4331,12 +4407,12 @@ async function loadShots(){
     if(!list.length){grid.innerHTML='<div class="aempty">هنوز اسکرین‌شاتی آپلود نکرده‌ای.</div>';return;}
     grid.innerHTML=list.map(s=>{
       const src="/api/screenshot?id="+encodeURIComponent(s.id);
-      const sym=s.symbol?`<b>${s.symbol}</b> · `:"";
-      const note=s.note?`${s.note}`:"بدونِ یادداشت";
+      const sym=s.symbol?`<b>${pfEsc(s.symbol)}</b> · `:"";
+      const note=s.note?`${pfEsc(s.note)}`:"بدونِ یادداشت";
       return `<div class="shot">
-        <img src="${src}" data-full="${src}" alt="chart">
-        <div class="meta">${sym}${note}<br>${s.created||""}
-          <br><button class="sdel" data-id="${s.id}" title="این اسکرین‌شات را برای همیشه حذف کن.">حذف</button></div>
+        <img src="${pfEsc(src)}" data-full="${pfEsc(src)}" alt="chart">
+        <div class="meta">${sym}${note}<br>${pfEsc(s.created||"")}
+          <br><button class="sdel" data-id="${pfEsc(s.id)}" title="این اسکرین‌شات را برای همیشه حذف کن.">حذف</button></div>
       </div>`;
     }).join("");
     grid.querySelectorAll("img").forEach(im=>{
@@ -4378,27 +4454,27 @@ async function loadAlarms(){
         const scanline=a.last_scan ? `آخرین پویش: ${a.last_scan}` : "در انتظارِ اولین پویش (تا ۵ دقیقه)";
         const px=a.last_price!=null ? `<span class="apx">فعلی: ${fmt(a.last_price)}</span>` : "";
         return `<div class="alarm-item">
-          <span class="asym">${a.symbol}</span>
-          <span class="arng">گپ‌بان · تایم‌فریم ${a.tf||"—"}</span>
+          <span class="asym">${pfEsc(a.symbol)}</span>
+          <span class="arng">گپ‌بان · تایم‌فریم ${pfEsc(a.tf||"—")}</span>
           ${px}
           <span class="astat"><span class="pill waiting">👁 زیرِ نظارت</span></span>
-          <button class="adel" data-id="${a.id}" title="این نظارتِ گپ را حذف کن؛ دیگر پویش نمی‌شود.">حذف</button>
-          <div class="arng" style="width:100%">${scanline} · ${seeded}${a.alerts?` · 🧩 هشدارها: ${a.alerts}`:""}</div>
-          ${last?`<div class="arng" style="width:100%">🔔 آخرین گپِ قابلِ اتکا (${last.at||""}): <b>${last.grade||"—"}</b> — ${last.why||""}</div>`:""}
+          <button class="adel" data-id="${pfEsc(a.id)}" title="این نظارتِ گپ را حذف کن؛ دیگر پویش نمی‌شود.">حذف</button>
+          <div class="arng" style="width:100%">${pfEsc(scanline)} · ${pfEsc(seeded)}${a.alerts?` · 🧩 هشدارها: ${pfEsc(a.alerts)}`:""}</div>
+          ${last?`<div class="arng" style="width:100%">🔔 آخرین گپِ قابلِ اتکا (${pfEsc(last.at||"")}): <b>${pfEsc(last.grade||"—")}</b> — ${pfEsc(last.why||"")}</div>`:""}
         </div>`;
       }
       const dirFa = (a.direction==="صعودی"||a.direction===1)?"خرید":((a.direction==="نزولی"||a.direction===-1)?"فروش":"—");
       const pill = trig
         ? `<span class="pill hit">✅ رسید!</span>`
         : `<span class="pill waiting">⏳ در انتظار</span>`;
-      const reason = trig && a.hit_reason ? `<div class="arng" style="width:100%">${a.hit_reason} · ${a.triggered_at||""}</div>` : "";
+      const reason = trig && a.hit_reason ? `<div class="arng" style="width:100%">${pfEsc(a.hit_reason)} · ${pfEsc(a.triggered_at||"")}</div>` : "";
       const px = a.last_price!=null ? `<span class="apx">فعلی: ${fmt(a.last_price)}</span>` : "";
       return `<div class="alarm-item ${trig?'trig':''}">
-        <span class="asym">${a.symbol}</span>
+        <span class="asym">${pfEsc(a.symbol)}</span>
         <span class="arng">${dirFa} · OTE ${fmt(a.low)}–${fmt(a.high)}</span>
         ${px}
         <span class="astat">${pill}</span>
-        <button class="adel" data-id="${a.id}" title="این آلارم را حذف کن؛ دیگر بررسی نمی‌شود.">حذف</button>
+        <button class="adel" data-id="${pfEsc(a.id)}" title="این آلارم را حذف کن؛ دیگر بررسی نمی‌شود.">حذف</button>
         ${reason}
       </div>`;
     }).join("");
@@ -4511,15 +4587,15 @@ function gapField(id){const el=document.getElementById(id);return el?el.value:""
 function gapChecksHtml(checks){
   return (checks||[]).map(c=>{
     const ok=c.status==="✓";
-    return `<div class="gap-ck ${ok?"ok":"no"}"><span>${c.status}</span>`
-      +`<span style="flex:1">${c.name}`
-      +(c.detail?` — <span class="jmsg">${c.detail}</span>`:"")+`</span>`
-      +`<span class="gstw">${gapVal(c.got)}/${gapVal(c.weight)}</span></div>`;
+    return `<div class="gap-ck ${ok?"ok":"no"}"><span>${pfEsc(c.status)}</span>`
+      +`<span style="flex:1">${pfEsc(c.name)}`
+      +(c.detail?` — <span class="jmsg">${pfEsc(c.detail)}</span>`:"")+`</span>`
+      +`<span class="gstw">${pfEsc(gapVal(c.got))}/${pfEsc(gapVal(c.weight))}</span></div>`;
   }).join("");
 }
 function gapCardHtml(g){
   if(!g) return "";
-  if(g.ok===false) return `<div class="err">${g.error||"خطای نامشخص"}</div>`;
+  if(g.ok===false) return `<div class="err">${pfEsc(g.error||"خطای نامشخص")}</div>`;
   const q=g.query||{}, sc=g.score||{}, lv=g.levels||{};
   const lvl=(g.found&&lv.entry_low!=null)
     ? `<div class="gap-lvl">`
@@ -4541,14 +4617,14 @@ function gapCardHtml(g){
     : "";
   return `<div class="card">
     <div class="rhead">
-      <div class="sym">${g.symbol} · ${g.tf}${g.htf?` <span class="jmsg">(بایاسِ ${g.htf})</span>`:""}</div>
-      <span class="price">قیمت: ${gapVal(g.price)}</span>
+      <div class="sym">${pfEsc(g.symbol)} · ${pfEsc(g.tf)}${g.htf?` <span class="jmsg">(بایاسِ ${pfEsc(g.htf)})</span>`:""}</div>
+      <span class="price">قیمت: ${pfEsc(gapVal(g.price))}</span>
       <div class="spacer"></div>
-      <div class="grade" style="background:${gapGradeColor(g.grade)}">${g.grade||"—"}</div>
+      <div class="grade" style="background:${gapGradeColor(g.grade)}">${pfEsc(g.grade||"—")}</div>
     </div>
     <div class="metaline">
-      <span>آدرسِ پرسش: <b>${q.bottom} → ${q.top}</b></span>
-      <span>وضعیتِ گپ: <b>${g.state_fa||gapVal(g.state)}</b></span>
+      <span>آدرسِ پرسش: <b>${pfEsc(q.bottom)} → ${pfEsc(q.top)}</b></span>
+      <span>وضعیتِ گپ: <b>${pfEsc(g.state_fa||gapVal(g.state))}</b></span>
       <span>هم‌پوشانیِ آدرس با گپِ واقعی: <b>${Math.round((g.overlap_pct||0)*100)}٪</b></span>
       ${born}
     </div>
@@ -4557,10 +4633,10 @@ function gapCardHtml(g){
       +`${(g.capped&&g.score&&g.score.grade_raw&&g.score.grade_raw!==g.grade)?` · درجهٔ خام: ${g.score.grade_raw}`:""}</div>
     ${g.reliable?`<div class="badge g-green">✅ قابلِ اتکا برای ورود (تأییدِ کافی)</div>`
       :`<div class="badge g-amber">⚠️ تأییدِ ناکافی — به‌تنهایی برای ورود کافی نیست</div>`}
-    ${g.verdict?`<div class="verdict">${g.verdict}</div>`:""}
+    ${g.verdict?`<div class="verdict">${pfEsc(g.verdict)}</div>`:""}
     <div style="margin-top:12px">${gapChecksHtml(g.checks)}</div>
     ${lvl}
-    ${(g.invalidations&&g.invalidations.length)?`<div class="gap-near"><b>ابطال‌ها:</b><br>${g.invalidations.map(x=>"• "+x).join("<br>")}</div>`:""}
+    ${(g.invalidations&&g.invalidations.length)?`<div class="gap-near"><b>ابطال‌ها:</b><br>${g.invalidations.map(x=>"• "+pfEsc(x)).join("<br>")}</div>`:""}
     ${caps}
     ${near}
   </div>`;
@@ -4618,7 +4694,7 @@ async function pfGapAsk(listMode){
     if(msg) msg.textContent="";
     if(d.ok===false){
       gapStateSet(d.error||"پرسش انجام نشد");
-      if(res) res.innerHTML=`<div class="err">${d.error||"پرسش انجام نشد"}</div>`;
+      if(res) res.innerHTML=`<div class="err">${pfEsc(d.error||"پرسش انجام نشد")}</div>`;
       return;
     }
     if(d.mode==="list"){
@@ -4635,7 +4711,7 @@ async function pfGapAsk(listMode){
     }
   }catch(err){
     gapStateSet("ارتباط با سرور قطع شد");
-    if(res) res.innerHTML=`<div class="err">ارتباط با سرور ناموفق بود: ${err}</div>`;
+    if(res) res.innerHTML=`<div class="err">ارتباط با سرور ناموفق بود: ${pfEsc(String(err))}</div>`;
   }finally{ if(go) go.disabled=false; if(ls) ls.disabled=false; }
 }
 (function(){
@@ -4697,9 +4773,9 @@ async function loadAutobackup(){
     const list=document.getElementById("abList");
     if(list){
       const rows=(j.backups||[]).map(b=>
-        '<div class="abrow"><span class="abname">'+b.name+'</span>'
-        +'<span class="abmeta">'+b.at+" · "+pfAbBytes(b.bytes)+"</span>"
-        +'<button class="upbtn abrestore" data-name="'+b.name+'" title="این نسخه را برگردان. مثلِ درون‌بری است: فقط چیزهای تازه اضافه می‌شود و هیچ ردیفِ فعلی پاک نمی‌شود.">↩️ برگرداندن</button></div>'
+        '<div class="abrow"><span class="abname">'+pfEsc(b.name)+'</span>'
+        +'<span class="abmeta">'+pfEsc(b.at)+" · "+pfAbBytes(b.bytes)+"</span>"
+        +'<button class="upbtn abrestore" data-name="'+pfEsc(b.name)+'" title="این نسخه را برگردان. مثلِ درون‌بری است: فقط چیزهای تازه اضافه می‌شود و هیچ ردیفِ فعلی پاک نمی‌شود.">↩️ برگرداندن</button></div>'
       ).join("");
       list.innerHTML = rows || '<div class="aempty">هنوز نسخه‌ای ساخته نشده.</div>';
       list.querySelectorAll(".abrestore").forEach(b=>{ b.onclick=()=>pfAbRestore(b.dataset.name); });
@@ -5883,6 +5959,12 @@ _REQ_LOCK = threading.Lock()
 _REQ_IDLE = threading.Event()
 _REQ_IDLE.set()
 
+# سقفِ کارهای سنگینِ هم‌زمان (تحلیل/بک‌تست/پرسشِ گپ): چند تب یا کلیکِ پشت‌سرهم
+# نباید ده‌ها واکشیِ موازی به Yahoo/Binance بفرستد و با ۴۲۹ همه را بی‌نتیجه کند.
+_HEAVY = threading.BoundedSemaphore(3)
+_HEAVY_WAIT = 10.0
+_BUSY_ERROR = {"error": "سرور مشغولِ تحلیل‌های دیگر است — چند لحظه بعد دوباره بزن"}
+
 
 def _req_enter():
     with _REQ_LOCK:
@@ -6027,7 +6109,8 @@ class Handler(BaseHTTPRequestHandler):
         # گیتِ توکن فقط وقتی فعال است که سرور روی شبکه باز باشد (--lan / --token)
         # فقط /api/health و /api/install آزادند (وضعیتِ اتصال برای پنلِ نصب لازم است)
         if _ACCESS_TOKEN and u.path not in ("/api/health", "/api/install"):
-            if (qs.get("token", [""])[0]) == _ACCESS_TOKEN and u.path == "/":
+            if (qs.get("token", [""])[0] or "") and hmac.compare_digest(
+                    qs.get("token", [""])[0], _ACCESS_TOKEN) and u.path == "/":
                 # ورود موفق → کوکی بده و بدونِ token در URL برو (توکن در هیستوری نمی‌ماند)
                 self.send_response(302)
                 self.send_header("Location", "/")
@@ -6068,6 +6151,8 @@ class Handler(BaseHTTPRequestHandler):
             style = (q.get("style", ["day"])[0]).strip()
             if not sym:
                 return self._send(400, json.dumps({"error": "نماد وارد نشده"}, ensure_ascii=False))
+            if not _HEAVY.acquire(timeout=_HEAVY_WAIT):
+                return self._send(200, json.dumps(_BUSY_ERROR, ensure_ascii=False))
             try:
                 r = analyze(sym, style)
                 _remember_analysis(sym, style, r)
@@ -6075,6 +6160,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 traceback.print_exc()
                 return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False))
+            finally:
+                _HEAVY.release()
         # پرسشِ «تأییدِ شکافِ ارزش منصفانه»: کاربر کف/سقفِ ناحیه و تایم‌فریم را
         # می‌دهد و اپ همان گپ را در دادهٔ زنده پیدا می‌کند و می‌گوید چقدر تأیید دارد
         # و می‌شود به آن اتکا کرد یا نه. بدونِ آدرس (lo/hi) حالتِ فهرست است:
@@ -6092,6 +6179,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, json.dumps(
                     {"ok": False, "error": "موتورِ گپ در دسترس نیست"},
                     ensure_ascii=False))
+            if not _HEAVY.acquire(timeout=_HEAVY_WAIT):
+                return self._send(200, json.dumps(_BUSY_ERROR, ensure_ascii=False))
             try:
                 lo = float(lo_raw) if lo_raw else None
                 hi = float(hi_raw) if hi_raw else None
@@ -6101,6 +6190,8 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 return self._send(200, json.dumps(
                     {"ok": False, "error": str(e)}, ensure_ascii=False))
+            finally:
+                _HEAVY.release()
         if u.path == "/api/health":
             return self._send(200, json.dumps({"ok": True}))
         # اطلاعاتِ نصب روی دستگاه: آدرسِ LAN و وضعیتِ HTTPS/توکن — ارزان و محلی
@@ -6221,6 +6312,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, json.dumps({"error": "نماد وارد نشده"}, ensure_ascii=False))
             if BT is None:
                 return self._send(200, json.dumps({"error": "موتورِ بک‌تست در دسترس نیست"}, ensure_ascii=False))
+            if not _HEAVY.acquire(timeout=_HEAVY_WAIT):
+                return self._send(200, json.dumps(_BUSY_ERROR, ensure_ascii=False))
             try:
                 # فقط درجه‌های شناخته‌شده: ورودیِ نامعتبر نباید به «۰ معامله»ی
                 # بی‌صدا تبدیل شود (کاربر فکر می‌کند استراتژی سود ندارد).
@@ -6276,6 +6369,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 traceback.print_exc()
                 return self._send(200, json.dumps({"error": str(e)}, ensure_ascii=False))
+            finally:
+                _HEAVY.release()
 
         if u.path == "/api/suggest-range":
             # بر اساسِ عمقِ walk و دیتای در دسترس، بازه‌ی پیشنهادیِ معتبر بده
@@ -6332,8 +6427,8 @@ class Handler(BaseHTTPRequestHandler):
                 shot = next((s for s in _load_shots() if str(s.get("id")) == str(sid)), None)
             if not shot:
                 return self._send(404, json.dumps({"error": "not found"}))
-            fp = os.path.join(SHOTS_DIR, shot["file"])
-            if not os.path.isfile(fp):
+            fp = _shot_path(shot.get("file"))
+            if not fp or not os.path.isfile(fp):
                 return self._send(404, json.dumps({"error": "file missing"}))
             try:
                 with open(fp, "rb") as f:
@@ -6421,7 +6516,9 @@ class Handler(BaseHTTPRequestHandler):
                 _save_shots(shots)
             if gone:
                 try:
-                    os.remove(os.path.join(SHOTS_DIR, gone["file"]))
+                    fp = _shot_path(gone.get("file"))
+                    if fp and os.path.isfile(fp):
+                        os.remove(fp)
                 except Exception:
                     pass
             return self._send(200, json.dumps({"deleted": sid}))
@@ -6452,27 +6549,28 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(SHOTS_DIR, exist_ok=True)
             # شناسهٔ یکتا: دو آپلود در یک میلی‌ثانیه نباید فایل/متادیتای هم را
             # بازنویسی کنند (همان درسی که در آلارم‌ها با پسوندِ یکتا حل شد).
+            # تخصیصِ شناسه، نوشتنِ فایل و ثبتِ متادیتا همه زیرِ یک قفل تا دو
+            # آپلودِ هم‌زمان نتوانند همان شناسه را بردارند.
             base = str(int(time.time() * 1000))
             with _shots_lock:
                 taken = {str(s.get("id")) for s in _load_shots()}
-            taken |= {os.path.splitext(f)[0] for f in os.listdir(SHOTS_DIR)}
-            sid, n = base, 1
-            while sid in taken:
-                sid = f"{base}-{n}"
-                n += 1
-            fname = f"{sid}.{ext}"
-            with open(os.path.join(SHOTS_DIR, fname), "wb") as f:
-                f.write(raw)
-            shot = {
-                "id": sid,
-                "file": fname,
-                "ctype": _ALLOWED_IMG.get(ext, "image/png"),
-                "symbol": str(d.get("symbol", "")).strip().upper(),
-                "note": str(d.get("note", "")).strip()[:500],
-                "size": len(raw),
-                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            with _shots_lock:
+                taken |= {os.path.splitext(f)[0] for f in os.listdir(SHOTS_DIR)}
+                sid, n = base, 1
+                while sid in taken:
+                    sid = f"{base}-{n}"
+                    n += 1
+                fname = f"{sid}.{ext}"
+                with open(os.path.join(SHOTS_DIR, fname), "wb") as f:
+                    f.write(raw)
+                shot = {
+                    "id": sid,
+                    "file": fname,
+                    "ctype": _ALLOWED_IMG.get(ext, "image/png"),
+                    "symbol": str(d.get("symbol", "")).strip().upper(),
+                    "note": str(d.get("note", "")).strip()[:500],
+                    "size": len(raw),
+                    "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
                 shots = _load_shots()
                 shots.insert(0, shot)
                 _save_shots(shots)
@@ -6499,7 +6597,8 @@ class Handler(BaseHTTPRequestHandler):
                                                doc.get("journal") or [],
                                                _journal_fields())
         if j_add:
-            _journal_write(rows)
+            with _journal_lock:
+                _journal_write(rows)
         with _alarms_lock:
             alarms, a_add, a_skip = BK.merge_alarms(_load_alarms(),
                                                     doc.get("alarms") or [])
@@ -6528,14 +6627,28 @@ class Handler(BaseHTTPRequestHandler):
                 if RK is None:
                     return self._send(200, json.dumps(
                         {"error": "ماژولِ ریسک بار نشد"}, ensure_ascii=False))
-                ln = int(self.headers.get("Content-Length", 0))
+                ln = int(self.headers.get("Content-Length", 0) or 0)
+                if ln > _MAX_JSON:
+                    return self._send(413, json.dumps({"error": "بدنه خیلی بزرگ است"}, ensure_ascii=False))
                 body = self.rfile.read(ln) if ln else b"{}"
                 d = json.loads(body.decode("utf-8"))
+                if not isinstance(d, dict):
+                    return self._send(400, json.dumps({"error": "بدنه باید شیءِ JSON باشد"}, ensure_ascii=False))
                 cur = RK.load_settings()
                 for k in ("balance", "risk_pct", "daily_loss_limit_pct",
                           "max_open_risk_pct"):
                     if d.get(k) is not None and str(d.get(k)).strip() != "":
-                        cur[k] = d[k]
+                        # عددی و ≥۰: رشته/منفی/NaN نباید در تنظیمات بنشیند
+                        # (load_settings بعداً آن را بی‌صدا نادیده می‌گرفت).
+                        try:
+                            v = float(str(d.get(k)).replace(",", "").strip())
+                        except Exception:
+                            v = None
+                        if v is None or v != v or v < 0 or v in (float("inf"), float("-inf")):
+                            return self._send(200, json.dumps(
+                                {"error": f"مقدارِ «{k}» باید عددِ ≥۰ باشد"},
+                                ensure_ascii=False))
+                        cur[k] = v
                 if d.get("account_ccy"):
                     cur["account_ccy"] = str(d["account_ccy"]).upper()[:3]
                 if isinstance(d.get("usd_per_quote"), dict):
@@ -6600,9 +6713,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_upload()
         if u.path == "/api/alarm":
             try:
-                ln = int(self.headers.get("Content-Length", 0))
+                ln = int(self.headers.get("Content-Length", 0) or 0)
+                if ln > _MAX_JSON:
+                    return self._send(413, json.dumps({"error": "بدنه خیلی بزرگ است"}, ensure_ascii=False))
                 body = self.rfile.read(ln) if ln else b"{}"
                 d = json.loads(body.decode("utf-8"))
+                if not isinstance(d, dict):
+                    return self._send(200, json.dumps({"error": "بدنه باید شیءِ JSON باشد"}, ensure_ascii=False))
                 sym = str(d.get("symbol", "")).strip().upper()
                 if not sym:
                     return self._send(200, json.dumps({"error": "نماد خالی است"}, ensure_ascii=False))
@@ -6699,10 +6816,16 @@ class Handler(BaseHTTPRequestHandler):
         if u.path != "/api/journal":
             return self._send(404, json.dumps({"error": "not found"}))
         try:
-            ln = int(self.headers.get("Content-Length", 0))
+            ln = int(self.headers.get("Content-Length", 0) or 0)
+            if ln > _MAX_JSON:
+                return self._send(413, json.dumps({"error": "بدنه خیلی بزرگ است"}, ensure_ascii=False))
             body = self.rfile.read(ln) if ln else b"{}"
             d = json.loads(body.decode("utf-8"))
+            if not isinstance(d, dict):
+                return self._send(200, json.dumps({"error": "بدنه باید شیءِ JSON باشد"}, ensure_ascii=False))
             p = d.get("plan") or {}
+            if not isinstance(p, dict):
+                return self._send(200, json.dumps({"error": "پلن نامعتبر است"}, ensure_ascii=False))
             if not p:
                 return self._send(200, json.dumps(
                     {"error": "پلنی برای ثبت نیست"}, ensure_ascii=False))
@@ -6723,10 +6846,17 @@ class Handler(BaseHTTPRequestHandler):
             bias_txt = " · ".join(f"{k}={v}" for k, v in bias.items())
             tfs = d.get("timeframes") or []
             kz = d.get("killzone") or ""
+            _pdir = str(p.get("direction", ""))
+            if RK is not None:
+                _dsign = RK.dir_sign(_pdir)
+            else:
+                _pdl = _pdir.lower()
+                _dsign = 1 if ("صعود" in _pdir or "خرید" in _pdir or "long" in _pdl or "buy" in _pdl) else (
+                    -1 if ("نزول" in _pdir or "فروش" in _pdir or "short" in _pdl or "sell" in _pdl) else 0)
             ns = argparse.Namespace(
                 file=_JR_FILE,
                 symbol=str(d.get("symbol", "")),
-                direction="long" if "صعود" in str(p.get("direction", "")) else "short",
+                direction="long" if _dsign >= 0 else "short",
                 session=kz,
                 tf=str(d.get("entry_tf", "")),
                 htf_bias=bias_txt,
@@ -6746,12 +6876,11 @@ class Handler(BaseHTTPRequestHandler):
             )
             import io
             buf = io.StringIO()
-            old = sys.stdout
-            sys.stdout = buf
-            try:
-                _JR.cmd_add(ns)
-            finally:
-                sys.stdout = old
+            # جایگزینیِ sys.stdout سراسری است؛ بدونِ قفل، دو ثبتِ هم‌زمان خروجیِ
+            # هم را می‌بلعیدند یا JSONِ خراب می‌ساختند.
+            with _journal_lock:
+                with contextlib.redirect_stdout(buf):
+                    _JR.cmd_add(ns)
             out = json.loads(buf.getvalue().strip() or "{}")
             if corr_before is not None and not out.get("error"):
                 # همین حالا که معامله ثبت شد، اگر با پوزیشن‌های بازِ قبلی
@@ -6784,6 +6913,12 @@ def main():
     _ACCESS_TOKEN = a.token
     CURRENT_PORT = a.port
     lan_open = (a.host == "0.0.0.0")
+    # امنیت: میزبانِ غیرِمحلی بدونِ توکن یعنی هر دستگاهی در شبکه می‌تواند
+    # ژورنال/آلارم/تنظیمات را بخواند و بنویسد. اگر توکنی داده نشده، یکی می‌سازیم.
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not _ACCESS_TOKEN:
+        import secrets
+        a.token = secrets.token_urlsafe(12)
+        _ACCESS_TOKEN = a.token
     if a.no_autorestart:
         _REV_WATCH["enabled"] = False
     # بدونِ -u خروجیِ ریدایرکتشده به فایل بافر می‌شود و لاگ‌ها (از جمله خطِ
@@ -6859,6 +6994,8 @@ def main():
     # هزینهٔ شبکه را ندهد. خطا/نبودِ شبکه بی‌صدا نادیده گرفته می‌شود.
     _bg(_feed_warm)
     print(f"✅ pipfound روی {url} بالا آمد.")
+    if _ACCESS_TOKEN and not a.lan:
+        print(f"   🔑 توکنِ دسترسی (میزبانیِ شبکه): {a.token}")
     if a.lan:
         info = _install_info()
         print("   📲 نصب روی دستگاه‌های دیگر (همان Wi-Fi):")

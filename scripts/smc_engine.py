@@ -16,6 +16,7 @@ Symbol resolution:
   - XAUUSD / GOLD                             -> Yahoo (GC=F)
 """
 import sys, json, urllib.request, urllib.parse, argparse, datetime, math, ssl, time
+import urllib.error
 import threading
 
 UA = {"User-Agent": "Mozilla/5.0"}
@@ -121,7 +122,9 @@ def http_get(url, attempts=3):
                 code = getattr(e.reason, "code", None)
             if code in (429, 500, 502, 503, 504):
                 retryable = True
-            elif isinstance(e, (TimeoutError, urllib.error.URLError)):
+            # HTTPError زیرکلاسِ URLError است؛ بدونِ شرطِ code is None، خطاهای
+            # ۴xxِ غیرقابل‌تکرار (مثلِ ۴۰۴/۴۰۱) هم بی‌دلیل سه بار تکرار می‌شدند.
+            elif code is None and isinstance(e, (TimeoutError, urllib.error.URLError)):
                 retryable = True
             if not retryable or i == attempts - 1:
                 raise
@@ -213,14 +216,25 @@ def fetch_yahoo(sym, tf, limit):
     url=(f"https://query1.finance.yahoo.com/v8/finance/chart/"
          f"{urllib.parse.quote(sym)}?interval={itv}&range={rng}")
     d=http_get(url)
-    res=d["chart"]["result"][0]
-    ts=res["timestamp"]; q=res["indicators"]["quote"][0]
+    chart=(d.get("chart") if isinstance(d,dict) else None) or {}
+    results=chart.get("result") if isinstance(chart,dict) else None
+    if not results:
+        err=(chart.get("error") or {}).get("description") if isinstance(chart,dict) else None
+        raise RuntimeError(f"Yahoo data missing for {sym}: {err or 'empty result'}")
+    res=results[0] if isinstance(results[0],dict) else {}
+    ts=res.get("timestamp") or []
+    quotes=(res.get("indicators") or {}).get("quote") or [{}]
+    q=(quotes[0] if quotes and isinstance(quotes[0],dict) else {})
+    opens,highs,lows,closes=(q.get(k) or [] for k in ("open","high","low","close"))
+    vols=q.get("volume") or []
     out=[]
     for i,t in enumerate(ts):
-        o,h,l,c=q["open"][i],q["high"][i],q["low"][i],q["close"][i]
+        if i>=len(opens) or i>=len(highs) or i>=len(lows) or i>=len(closes): continue
+        o,h,l,c=opens[i],highs[i],lows[i],closes[i]
         if None in (o,h,l,c): continue
+        v=vols[i] if i<len(vols) else 0
         out.append({"t":int(t),"o":float(o),"h":float(h),"l":float(l),
-                    "c":float(c),"v":float(q.get("volume",[0]*len(ts))[i] or 0)})
+                    "c":float(c),"v":float(v or 0)})
     # resample to 4h if requested (yahoo gives 1h) — با طولِ واقعیِ ۴ساعته تا سبد
     # روی مرزِ UTC بنشیند (فیکس D3/P0-3)، نه روی «شروعِ آرایه».
     if tf=="4h": out=resample(out,4,tf_sec=TF_SECONDS["4h"])
@@ -334,8 +348,9 @@ def _candles_put(src, sym, tf, limit, raw):
         e = _CANDLES.get(key)
         # اگر نسخهٔ کش‌شده بلندتر و تازه است، دادهٔ جدیدِ کوتاه‌تر آن را جای نزند
         # (وگرنه درخواستِ بعدیِ بزرگ‌تر یک دانلودِ بی‌فایده می‌گیرد).
+        # TTL را تمدید نکن: درخواست‌های کوتاه‌ترِ پیاپی (مثلِ SMT با limit=200)
+        # نباید عمرِ دادهٔ بلندترِ کهنه را بی‌نهایت تازه نگه دارند.
         if e and now < e[0] and len(e[1]) > len(raw):
-            e[0] = now + candle_ttl(tf)
             return
         _CANDLES[key] = [now + candle_ttl(tf), [dict(b) for b in raw], len(raw)]
         if len(_CANDLES) > _CANDLES_MAX:
@@ -683,8 +698,8 @@ def liquidity(bars, sw, tol=0.0007, tf=None):
     PDH/PDL و رِنجِ آسیایی. اینها به فهرستِ اهدافِ بای‌ساید/سل‌ساید تزریق می‌شوند تا
     پلن‌ساز بتواند به لیکوئیدیتیِ واقعیِ ICT هدف‌گذاری کند، نه فقط سقف/کفِ مساویِ نادر.
     """
-    highs=[s[1] for s in sw if s[2]=="H"][-8:]
-    lows=[s[1] for s in sw if s[2]=="L"][-8:]
+    highs=[s[1] for s in sw if s[2]=="H" and s[1]][-8:]
+    lows=[s[1] for s in sw if s[2]=="L" and s[1]][-8:]
     eqh=[]; eql=[]
     for i in range(len(highs)):
         for j in range(i+1,len(highs)):
